@@ -18,6 +18,7 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/localapi"
 	"github.com/Binary-Adventure/agent-net/internal/mcp"
 	"github.com/Binary-Adventure/agent-net/internal/node"
+	"github.com/Binary-Adventure/agent-net/internal/relay"
 )
 
 func cmdVersion() int {
@@ -44,6 +45,8 @@ func main() {
 		code = cmdRun(os.Args[2:])
 	case "mcp":
 		code = cmdMCP(os.Args[2:])
+	case "relay":
+		code = cmdRelay(os.Args[2:])
 	case "send":
 		code = cmdSend(os.Args[2:])
 	case "wait":
@@ -56,7 +59,47 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|send|wait> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|relay|send|wait> [flags]")
+}
+
+func cmdRelay(args []string) int {
+	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "relay config file")
+	printID := fs.Bool("print-id", false, "initialize identity if needed, print relay id and exit")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *cfgPath == "" {
+		fmt.Fprintln(os.Stderr, "relay: -c relay.json required")
+		return 2
+	}
+	cfg, err := relay.LoadConfig(*cfgPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "relay config:", err)
+		return 1
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	srv, err := relay.NewServer(cfg, logger)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "relay:", err)
+		return 1
+	}
+	if *printID {
+		fmt.Println(srv.ID())
+		srv.Close()
+		return 0
+	}
+	fmt.Printf("relay_id: %s\n", srv.ID())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	if err := srv.Start(ctx); err != nil {
+		fmt.Fprintln(os.Stderr, "relay:", err)
+		return 1
+	}
+	logger.Info("agentnet relay running", "id", srv.ID(), "listen", srv.Addr(), "ttl_hours", cfg.MessageTTLHours, "max_envelopes", cfg.MaxEnvelopesPerNode, "max_bytes", cfg.MaxEnvelopeBytes)
+	<-ctx.Done()
+	srv.Close()
+	return 0
 }
 
 func cmdMCP(args []string) int {

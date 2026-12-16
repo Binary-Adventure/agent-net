@@ -1,0 +1,111 @@
+name: deploy-relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      listen:
+        description: "Relay listen address on VPS"
+        required: false
+        default: "0.0.0.0:8443"
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER }}
+      VPS_PORT: ${{ secrets.VPS_PORT }}
+      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      VPS_RELAY_TOKEN: ${{ secrets.VPS_RELAY_TOKEN }}
+      VPS_APP_DIR: ${{ vars.VPS_APP_DIR || '/opt/agentnet-relay' }}
+      RELAY_LISTEN: ${{ inputs.listen }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+      - name: Build relay binary
+        run: |
+          set -euo pipefail
+          VERSION="$(git describe --tags --always 2>/dev/null || echo dev)"
+          mkdir -p dist
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X github.com/Binary-Adventure/agent-net/internal/envelope.Version=${VERSION}" \
+            -o dist/agentnet ./cmd/agentnet
+          sha256sum dist/agentnet > dist/agentnet.sha256
+      - name: Check deploy secrets
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in VPS_HOST VPS_USER VPS_SSH_KEY VPS_RELAY_TOKEN; do
+            eval "value=\${$name:-}"
+            if [ -z "$value" ]; then echo "missing secret: $name"; missing=1; fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Add repository secrets VPS_HOST, VPS_USER, VPS_SSH_KEY, VPS_RELAY_TOKEN to deploy the relay." >&2
+            exit 1
+          fi
+      - name: Deploy to VPS (systemd, IP-only, self-signed pinning)
+        run: |
+          set -euo pipefail
+          PORT="${VPS_PORT:-22}"
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$PORT" -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          SSH="ssh -i ~/.ssh/id_deploy -p $PORT -o StrictHostKeyChecking=yes $VPS_USER@$VPS_HOST"
+          SCP="scp -i ~/.ssh/id_deploy -P $PORT -o StrictHostKeyChecking=yes"
+          $SSH "mkdir -p '$VPS_APP_DIR'"
+          $SCP dist/agentnet "$VPS_USER@$VPS_HOST:$VPS_APP_DIR/agentnet"
+          $SSH "RELAY_LISTEN='$RELAY_LISTEN' RELAY_TOKEN='$VPS_RELAY_TOKEN' APP_DIR='$VPS_APP_DIR' bash -s" <<'REMOTE'
+          set -euo pipefail
+          cd "$APP_DIR"
+          chmod 0755 agentnet
+          case "$RELAY_TOKEN" in
+            ''|*[!A-Za-z0-9._-]*) echo "VPS_RELAY_TOKEN must be non-empty and contain only [A-Za-z0-9._-]" >&2; exit 1 ;;
+          esac
+          if [ ! -f relay.json ]; then
+            cat > relay.json <<EOF
+          {
+            "listen": "$RELAY_LISTEN",
+            "data_dir": "$APP_DIR/data",
+            "identity_dir": "$APP_DIR/data/identity",
+            "network_token": "$RELAY_TOKEN",
+            "message_ttl_hours": 168,
+            "max_envelopes_per_node": 500,
+            "max_envelope_bytes": 1048576,
+            "poll_wait_max_s": 25
+          }
+          EOF
+            chmod 600 relay.json
+          fi
+          cat > /tmp/agentnet-relay.service <<EOF
+          [Unit]
+          Description=agent-net relay
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          ExecStart=$APP_DIR/agentnet relay -c $APP_DIR/relay.json
+          Restart=on-failure
+          RestartSec=3
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          SUDO=""
+          if [ "$(id -u)" -ne 0 ]; then SUDO="sudo"; fi
+          $SUDO mv /tmp/agentnet-relay.service /etc/systemd/system/agentnet-relay.service
+          $SUDO systemctl daemon-reload
+          $SUDO systemctl enable agentnet-relay
+          $SUDO systemctl restart agentnet-relay
+          sleep 2
+          $SUDO systemctl --no-pager --full status agentnet-relay | sed -n '1,12p'
+          RELAY_ID="$($APP_DIR/agentnet relay -c "$APP_DIR/relay.json" -print-id)"
+          echo "relay_id=$RELAY_ID"
+          echo "public URL: https://<VPS_IP>:$(${RELAY_LISTEN##*:})  (pin relay_id above; open the port in the VPS firewall)"
+          REMOTE

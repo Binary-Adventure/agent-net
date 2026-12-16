@@ -5,5 +5,7 @@ config*.json
 !config.example.json
 dist/
 sessions.json
+relay.json
+relay-data/
 *.log
 *.exe

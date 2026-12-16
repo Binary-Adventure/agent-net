@@ -1,0 +1,10 @@
+{
+  "listen": "0.0.0.0:8443",
+  "data_dir": "relay-data",
+  "identity_dir": "relay-data/identity",
+  "network_token": "replace-with-long-random-secret",
+  "message_ttl_hours": 168,
+  "max_envelopes_per_node": 500,
+  "max_envelope_bytes": 1048576,
+  "poll_wait_max_s": 25
+}
