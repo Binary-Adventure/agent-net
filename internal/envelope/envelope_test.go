@@ -124,6 +124,7 @@ func TestErrorIsAndStatus(t *testing.T) {
 		CodeConflict:         409,
 		CodeTooLarge:         413,
 		CodeChecksumMismatch: 422,
+		CodeQuotaExceeded:    429,
 		CodeBusy:             503,
 		CodeTimeout:          504,
 		CodeInternal:         500,

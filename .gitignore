@@ -3,6 +3,7 @@
 data/
 config*.json
 !config.example.json
+!config.network.example.json
 dist/
 sessions.json
 relay.json

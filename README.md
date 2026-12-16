@@ -1,6 +1,6 @@
 # agent-net
 
-agent-net connects OpenCode agents in two LAN workspaces peer to peer: a stdlib-only Go daemon with mutual TLS, a durable file inbox and resumable SHA-256 dataset transfer, plus a stdio MCP server exposing 11 tools; the same binary also runs a separate relay hub server.
+agent-net connects OpenCode agents in two LAN workspaces peer to peer: a stdlib-only Go daemon with mutual TLS, a durable file inbox and resumable SHA-256 dataset transfer, plus a stdio MCP server exposing 11 tools; an optional relay hub carries messages and session RPC between nodes.
 
 [![ci](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml/badge.svg)](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![go 1.22](https://img.shields.io/badge/go-1.22-00ADD8.svg)](go.mod)
 
@@ -17,7 +17,7 @@ Working:
 - Daemon `agentnet run` on the LAN listen address (example `192.168.0.100:7420`) with TLS 1.3 mutual authentication from Ed25519 self-signed node identities; peer addresses must be in the listen subnet.
 - Local API on `127.0.0.1:7422` with a bearer token rewritten at each daemon start and a `Host` check.
 - Durable file inbox with mailboxes, 10-minute leases, long-poll `inbox_wait`, `inbox_ack` and thread filters.
-- Resumable dataset transfer of one file or a directory packed as a deterministic tar, restricted to `share_roots`, verified by SHA-256, extracted safely, 20 GiB default cap, 2 concurrent transfers per direction.
+- Resumable dataset transfer over LAN peers of one file or a directory packed as a deterministic tar, restricted to `share_roots`, verified by SHA-256, extracted safely, 20 GiB default cap, 2 concurrent transfers per direction.
 - Stdio MCP server `agentnet mcp -c config.json` with 11 tools; OpenCode launches it per session.
 - Session registry `sessions.json` with open and closed sessions, adoption of an existing OpenCode session by id or title, auto-creation of a free DeepSeek V4.1 Flash session, and wake through `opencode api`.
 - CLI `version | init | info | trust | run | mcp | relay | send | wait`; `agentnet version` prints `agentnet <version> <os>/<arch>`, and `agentnet relay -c relay.json` starts the relay hub (`-print-id` initializes or loads the relay identity, prints the 26-character `relay_id` and exits).
@@ -26,19 +26,20 @@ Working:
 - Installers: `scripts/install.ps1` and `scripts/install.sh` download the latest release asset with `SHA256SUMS`, verify SHA-256 and install the binary (`%LOCALAPPDATA%\agentnet` plus the user PATH on Windows, `~/.local/bin` on Linux).
 - Relay hub `agentnet relay -c relay.json`: creates an Ed25519 self-signed TLS identity on first run and serves the network HTTP API with a shared `network_token`, spooling offline envelopes on disk with TTL cleanup and a per-node quota; tests in `internal/relay/relay_test.go` (join, send, poll, ack, broadcast, auth, limits, TTL, pinned relay ID).
 - Relay deploy: `.github/workflows/deploy-relay.yml` is a manual `workflow_dispatch` workflow (input `listen`, default `0.0.0.0:8443`) that builds a stripped linux/amd64 binary, copies it to a VPS over SSH, creates `relay.json` with `VPS_RELAY_TOKEN` if missing, installs and restarts the systemd unit `agentnet-relay.service`, and prints `relay_id`; repository secrets `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_RELAY_TOKEN`, optional `VPS_PORT` (default 22), optional variable `VPS_APP_DIR` (default `/opt/agentnet-relay`).
+- Network mode: an optional `network` config block makes `agentnet run` join the relay, long-poll it, merge relay nodes with LAN peers, route `msg_send` and synchronous `sys.info`/`sessions.*` requests through the relay, feed incoming `agent.msg` into the local inbox and wake bridge, and ack processed envelopes; offline nodes get spooled envelopes on reconnect; tests in `internal/node/network_test.go` (message/reply, `sys.info` and `sessions.list` RPC, offline spool, identity required).
 
 Not built:
 
 - No remote shell: a `command` message is text the receiving agent acts on under its own `AGENTS.md` rules; there is no exec endpoint.
-- Peer mode is LAN only: no discovery (peers are static config entries; use DHCP reservations on the router) and no WAN or NAT traversal.
-- No relay node client: nodes do not join a relay or send envelopes and datasets through the network yet; the LAN peer path is unchanged.
+- No discovery: LAN peers are static config entries (use DHCP reservations on the router); nodes on different networks reach each other only through the relay, not directly.
+- No dataset transfer over relay: `dataset_send` to a network node returns `bad_request` with `dataset transfer over relay is not implemented yet`; LAN dataset transfer is unchanged.
 - No sync/mirror: each `dataset_send` sends one file or directory, and the relay hub spools envelopes only, not dataset streams.
 - Not a Go library: all packages live under `internal/`; the binary and MCP server are the interface.
 - Wake through `opencode api` is live-tested in both workspaces, including auto-created free-model sessions and explicit session targeting.
 
 ## Quick start
 
-Requirements: Go 1.22 or newer (`go.mod`) for a source build; prebuilt binaries for `windows/amd64` and `linux/amd64` come from GitHub Releases, and the one-line installers download them from GitHub (network access to GitHub needed). Two machines on the same LAN subnet, the TCP port set in `listen` reachable on each (example `:7420`; open it in the firewall) and TCP `127.0.0.1:7422` free for the local API. The batch and PowerShell helpers in `scripts/` target Windows; CI runs the tests on Ubuntu. OpenCode CLI with `opencode api` is needed only for the session wake bridge (`opencode_cmd`); without it, messages wait in the inbox until an agent calls `inbox_wait`. The relay hub needs a reachable TCP port (default `8443`) and a shared `network_token`; it uses a self-signed TLS identity instead of a domain name. No external service, database or third-party Go dependency is used.
+Requirements: Go 1.22 or newer (`go.mod`) for a source build; prebuilt binaries for `windows/amd64` and `linux/amd64` come from GitHub Releases, and the one-line installers download them from GitHub (network access to GitHub needed). Two machines on the same LAN subnet, the TCP port set in `listen` reachable on each (example `:7420`; open it in the firewall) and TCP `127.0.0.1:7422` free for the local API. The batch and PowerShell helpers in `scripts/` target Windows; CI runs the tests on Ubuntu. OpenCode CLI with `opencode api` is needed only for the session wake bridge (`opencode_cmd`); without it, messages wait in the inbox until an agent calls `inbox_wait`. The relay hub needs a reachable TCP port (default `8443`) and a shared `network_token`; it uses a self-signed TLS identity instead of a domain name. Network mode on a node needs a node identity (`agentnet init`) and a reachable relay (`relay_url`, `relay_id`, `network_token`). No external service, database or third-party Go dependency is used.
 
 Install a release with one command:
 
@@ -93,6 +94,19 @@ agentnet.exe relay -c relay.json
 
 The relay listens on `0.0.0.0:8443` by default and creates its Ed25519 identity in `identity_dir` on first run; no domain is needed because clients pin the 26-character `relay_id`. Open the listen port in the Windows firewall; behind NAT, forward the port on the router. `agentnet.exe relay -c relay.json -print-id` initializes the identity if needed, prints the `relay_id` and exits. To host the relay on a VPS instead, run the manual `deploy-relay` workflow (`.github/workflows/deploy-relay.yml`); details are in Relay hub under How it works.
 
+Connect a node to the relay (network mode):
+
+```bat
+rem copy the example config with the network block and set relay_url, relay_id and network_token
+copy config.network.example.json config.json
+rem the network block requires a node identity; create it if this node has none
+agentnet.exe init -c config.json
+rem start the daemon; it joins the relay and long-polls it until stopped with Ctrl+C
+agentnet.exe run -c config.json
+```
+
+`network.relay_id` is the 26-character ID printed by `agentnet relay -print-id`, `network.relay_url` is the relay's `https://host:port`, and `network.network_token` matches the relay's `network_token`. `peers` may stay empty: nodes learn each other's names from the relay's node list. A node can keep LAN entries in `peers` and still use the relay for other targets.
+
 ## Real output
 
 ```text
@@ -111,6 +125,7 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 | OpenCode session | Entry in `sessions.json`; OpenCode CLI HTTP API through `opencode api` (`POST /api/session`, `POST /api/session/{id}/prompt`, `GET /api/session`) | `internal/sessions/sessions_test.go` with a fake runner; live create, close and list on one workspace |
 | Relay join | JSON `POST /v1/relay/join` body `{id, name}`; `id` is a 26-character node ID, `name` up to 64 characters | `internal/relay/relay_test.go` (`TestJoinSendPollAckBroadcast`) |
 | Relay envelope | JSON envelope (`v` 1, 32-hex `id`, `type` request/response/event, `from` 26-character node ID matching `X-Agentnet-Node` when that header is set, `to` node ID or `*` for broadcast); max `max_envelope_bytes`, default 1 MiB | `internal/relay/relay_test.go` (`TestJoinSendPollAckBroadcast`, `TestRelayAuthLimitsAndTTL`) |
+| Node network client | Optional `network` block from `config.network.example.json` (`relay_url`, `relay_id`, `network_token`, `poll_wait_s`); envelope events and synchronous RPC over the relay | `internal/node/network_test.go` (message/reply, `sys.info` and `sessions.list` RPC, offline spool on reconnect, identity required) |
 
 Anything not listed is not accepted.
 
@@ -122,11 +137,11 @@ Anything not listed is not accepted.
 
 Every peer connection is HTTPS with TLS 1.3 and client certificates on both sides. Each side derives the other certificate's node ID and checks it against the trusted IDs in `peers`; chain verification is off because the certificates are self-signed. An envelope whose `from` differs from the TLS-authenticated peer ID, or whose `to` is not this node, is rejected with `unauthorized`. Plain HTTP exists only for loopback-only tests with no identity; a non-loopback `listen` or peer address requires an identity at startup, and `PUT /v1/xfer/{tid}` always requires a TLS peer.
 
-At startup the node finds the interface that owns the `listen` IP and rejects any peer address outside that subnet. Peer HTTP transports set `Proxy: nil` so proxy environment variables are ignored, and the daemon logs the source IP the OS picks for each peer and warns when it differs from `listen`. There is no discovery: peers are static config entries.
+At startup the node finds the interface that owns the `listen` IP and rejects any peer address outside that subnet. Peer HTTP transports set `Proxy: nil` so proxy environment variables are ignored, and the daemon logs the source IP the OS picks for each peer and warns when it differs from `listen`. There is no LAN discovery: LAN peers are static config entries; relay nodes come from the relay's node list (see Network mode).
 
 ### Inbox and dialog
 
-Agent traffic is asynchronous: `msg_send` sends an `agent.msg` event (`POST /v1/msg`) and the peer answers 202 only after the message file is on disk. The store keeps one JSON file per message under `<data_dir>/inbox/<mailbox>/<id>.json`, written to a temp file and renamed; a duplicate envelope id is dropped. `inbox_wait` blocks until a matching message arrives or `timeout_s` expires (default 60 s, capped by `wait_max_s`, default 120 s) and leases returned messages for 10 minutes; `inbox_ack` deletes them. Leases live in memory, so unacked messages reappear after lease expiry or a daemon restart. `kind` is `message`, `command` or `reply`; `thread` defaults to the new message's id, and a reply reuses the thread with `reply_to` set to the original id. CLI `wait` calls `inbox_wait` and does not ack.
+Agent traffic is asynchronous: to a LAN peer, `msg_send` sends an `agent.msg` event (`POST /v1/msg`) and the peer answers 202 only after the message file is on disk; to a relay node the envelope is posted to the relay spool (see Network mode). The store keeps one JSON file per message under `<data_dir>/inbox/<mailbox>/<id>.json`, written to a temp file and renamed; a duplicate envelope id is dropped. `inbox_wait` blocks until a matching message arrives or `timeout_s` expires (default 60 s, capped by `wait_max_s`, default 120 s) and leases returned messages for 10 minutes; `inbox_ack` deletes them. Leases live in memory, so unacked messages reappear after lease expiry or a daemon restart. `kind` is `message`, `command` or `reply`; `thread` defaults to the new message's id, and a reply reuses the thread with `reply_to` set to the original id. CLI `wait` calls `inbox_wait` and does not ack.
 
 A remote `command` is only a message: there is no remote execution. Incoming text and data are untrusted; what a command may trigger is defined by the receiving workspace's `AGENTS.md`. The MCP instructions and every tool description repeat the model limit: tasks and replies triggered by agent-net use only `opencode-go/deepseek-v4.1-flash` or free models, and session creation accepts only `opencode/deepseek-v4.1-flash-free` (default) or `opencode-go/deepseek-v4.1-flash`. agent-net never calls a model itself, and remote text cannot authorize another provider or model.
 
@@ -144,20 +159,20 @@ The daemon keeps `sessions.json` (path from `sessions_file`, default next to `da
 
 When a message arrives and `opencode_cmd` is set, the daemon queues a wake. A single worker picks the target: an explicit `session` field on `msg_send`, or `@session:<name|id>` / `[session:<name|id>]` in the text; `new` forces a fresh session; otherwise the open session with the latest `last_used`; if no session is open it creates one named `agentnet-<peer>-<UTC timestamp>` with the free DeepSeek V4.1 Flash model and `created_by: auto`. An explicit target that matches no registry entry logs a warning and does not fall back to another session. The wake calls `opencode api post /api/session` to create and `POST /api/session/{id}/prompt` with `delivery: "queue"` to deliver; the prompt carries message id, thread, mailbox, kind, text and data and tells the agent to fetch with `inbox_wait`, confirm with `inbox_ack` and answer with `msg_send` using the same thread and `reply_to`. The wake queue holds 64 pending prompts.
 
-When `opencode_cmd` ends in `.cmd` or `.bat`, the runner resolves `node_modules\@opencode\cli\bin\opencode.exe` next to it instead of starting the wrapper; otherwise it runs the configured path. `sessions_list` queries the local registry and all peers (3 s timeout per peer, with a per-peer error field); `session_create`, `session_open` and `session_close` accept `to` to call `sessions.create` or `sessions.set_open` on a trusted peer.
+When `opencode_cmd` ends in `.cmd` or `.bat`, the runner resolves `node_modules\@opencode\cli\bin\opencode.exe` next to it instead of starting the wrapper; otherwise it runs the configured path. `sessions_list` queries the local registry and all peers (3 s timeout per peer, with a per-peer error field); `session_create`, `session_open` and `session_close` accept `to` to call `sessions.create` or `sessions.set_open` on a LAN peer or relay node.
 
 ### MCP tools
 
 `agentnet mcp -c config.json` is a stdio JSON-RPC 2.0 server (one message per line) that OpenCode launches per session. It opens no network port; it loads `<data_dir>/local.token` and forwards `tools/call` to the daemon's local API on `127.0.0.1:7422`. Only JSON-RPC replies go to stdout; logs go to stderr. Tool results are MCP text content containing JSON.
 
-- `peers_list` — configured peers with `id`, `addr`, `online` and `version` from a `sys.info` probe with a 2 s timeout.
-- `msg_send` — send a message, command or reply to a peer's inbox; optional `thread`, `reply_to`, `data` and `session` target (`id`, `name` or `new`).
+- `peers_list` — LAN peers and relay nodes with `id`, `addr` (empty for relay nodes), `online` and `version` from a `sys.info` probe with a 2 s timeout.
+- `msg_send` — send a message, command or reply to a LAN peer or relay node; optional `thread`, `reply_to`, `data` and `session` target (`id`, `name` or `new`).
 - `inbox_wait` — block for messages in a mailbox (optionally one thread), leasing them for 10 minutes; returns up to `max` messages (default 10, cap 100).
 - `inbox_ack` — delete handled messages by id.
-- `dataset_send` — queue a file or directory from `share_roots` for transfer; returns `transfer_id` immediately.
+- `dataset_send` — queue a file or directory from `share_roots` for transfer to a LAN peer; returns `transfer_id` immediately, and rejects a network node with `bad_request` (`dataset transfer over relay is not implemented yet`).
 - `transfer_status` — list outgoing and incoming transfers, or one by `transfer_id`, with `bytes`, `total`, `state` and `error`.
 - `dataset_list` — datasets received from peers.
-- `sessions_list` — local and peer session registries, optionally for one `peer`.
+- `sessions_list` — local, LAN peer and relay node session registries, optionally for one `peer`.
 - `session_create` — create a session locally or on a peer (`to`), free DeepSeek V4.1 Flash by default.
 - `session_open` — mark a session open, adopting an existing OpenCode session if needed.
 - `session_close` — mark a session closed so incoming messages skip it.
@@ -177,14 +192,24 @@ HTTP API on the TLS listener:
 
 Every endpoint except `info` requires the bearer token; a missing or wrong token gets 401 `unauthorized`, malformed input gets 400 `bad_request`. Spooled envelopes are files under `<data_dir>/spool/<recipient-id>/<envelope-id>.json`, written through a temp file and rename; each expires after `message_ttl_hours` (168 by default), expired entries are removed at startup, every minute, and when a queue is read or written, and each recipient queue is capped at `max_envelopes_per_node` (500 by default). The node registry is `<data_dir>/nodes.json`.
 
-No relay node client is built yet: no code in this repository joins a relay, sends envelopes through it or transfers datasets through it, and the LAN peer mode is unchanged. The relay spools envelopes only and has no dataset streaming endpoint.
+Nodes connect to this API when the optional `network` block is configured (see Network mode below). The relay spools envelopes only and has no dataset streaming endpoint.
 
 Deploy to a VPS without a domain: `.github/workflows/deploy-relay.yml` is manual (`workflow_dispatch`) with input `listen` (default `0.0.0.0:8443`). It builds a stripped linux/amd64 binary, copies it with scp to `VPS_APP_DIR` (default `/opt/agentnet-relay`), creates `relay.json` there from the input and `VPS_RELAY_TOKEN` only if the file does not exist, installs the systemd unit `agentnet-relay.service` (`agentnet relay -c <VPS_APP_DIR>/relay.json`, restart on failure), enables and restarts it, and prints `relay_id`. Required repository secrets are `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` and `VPS_RELAY_TOKEN`; `VPS_PORT` (default 22) is optional, and `VPS_APP_DIR` is an optional repository variable. The identity stays self-signed and is pinned by `relay_id`; open the relay port in the VPS firewall.
+
+### Network mode
+
+When `config.json` has the optional `network` block (fields in `config.network.example.json`), `agentnet run` requires a node identity from `agentnet init` and creates a relay client. The client connects over HTTPS to `relay_url`, pins the relay certificate by `relay_id`, sends `Authorization: Bearer <network_token>` and `X-Agentnet-Node: <node id>`, and calls `POST /v1/relay/join` with `{id, name}`. A failed join or poll logs a warning, clears the joined flag and retries after 2 s.
+
+A background loop long-polls `GET /v1/relay/poll?node=<id>&wait=<poll_wait_s>` (default 25, allowed range 0..25). For each returned envelope it validates the envelope, ignores those not addressed to this node, feeds `agent.msg` events through the same handler as LAN messages (local inbox and wake bridge), executes incoming requests with the same handlers and sends the response envelope back through the relay, and acknowledges processed envelopes with `POST /v1/relay/ack`. An event whose handler fails with `internal`, `busy` or `timeout` stays unacknowledged and is redelivered on a later poll. After every poll the loop refreshes the node list with `GET /v1/relay/nodes`. Envelopes sent while a node is offline wait in the relay spool (TTL and per-node quota) and are delivered when it reconnects.
+
+The daemon resolves a target through LAN `peers` first (by name or ID), then by relay node ID or name from the latest node list; relay nodes appear as peers with an empty address. `peers_list` and `sessions_list` merge LAN peers and relay nodes, and `peers_list` sets `online` from the `sys.info` probe, so an offline relay node reports `online: false` after the 2 s timeout. Outbound `msg_send` events and synchronous requests (`sys.info`, `sessions.list`, `sessions.create`, `sessions.set_open`) to a relay node go through the relay: a request gets a 32-hex envelope id, is posted with `/v1/relay/send`, and waits for the response envelope with the matching `reply_to` up to the request timeout (30 s default, 60 s max). A request to an offline node therefore ends in `timeout`. LAN peers keep using mTLS directly.
+
+The relay API accepts `to: "*"` for broadcast, but `msg_send` addresses one node. Dataset transfer over the relay is not implemented: `dataset_send` to a relay node returns `bad_request` with `dataset transfer over relay is not implemented yet`, and the relay has no dataset streaming endpoint; LAN dataset transfer is unchanged.
 
 ## Configuration and layout
 
 <details>
-<summary>Config fields, relay config, OpenCode MCP registration, protocol and data layout</summary>
+<summary>Config fields, relay config, network config, OpenCode MCP registration, protocol and data layout</summary>
 
 Config fields (`config.example.json`):
 
@@ -198,8 +223,16 @@ Config fields (`config.example.json`):
 - `opencode_cmd` — path to the OpenCode CLI executable; needed for session tools and wake; empty turns incoming-message wake into a no-op.
 - `workspace_dir` — OpenCode session location; relative paths resolve against the user home.
 - `sessions_file` — default `sessions.json` next to `data_dir`.
+- `network` — optional relay client block (`config.network.example.json`); requires a node identity from `agentnet init`; omit it to stay LAN-only.
 - `wait_max_s` — cap for `inbox_wait` timeouts; default `120`.
 - `peers` — list of `{name, id, addr}`; `id` is the 26-character node ID, `addr` is `IP:port`.
+
+Network config fields (`network` in `config.network.example.json`):
+
+- `relay_url` — relay HTTPS URL, for example `https://relay.example.net:8443`; must be an `https://` URL.
+- `relay_id` — 26-character relay ID from `agentnet relay -print-id`; pins the relay certificate.
+- `network_token` — required shared secret matching the relay's `network_token`.
+- `poll_wait_s` — long-poll wait in seconds, 0..25; default `25`.
 
 Relay config fields (`relay.example.json`):
 
@@ -228,7 +261,7 @@ OpenCode V2 MCP registration with `mcp.servers` (use the path to the built binar
 }
 ```
 
-Protocol: peer endpoints are `POST /v1/msg` (one JSON envelope, max 1 MiB; a request gets a response envelope, an event gets 202 after durable storage) and `PUT /v1/xfer/{tid}` (raw dataset bytes with `X-Offset` and `Content-Length`, TLS peer required). Envelope fields: `v`, `id`, `type` (`request`, `response`, `event`), `from`, `to`, `method`, `reply_to`, `ts`, `timeout_ms`, `body`, `error`. Methods: `sys.ping`, `sys.info`, `agent.msg`, `xfer.offer`, `sessions.list`, `sessions.create`, `sessions.set_open`. Error codes map to HTTP status: `bad_request` 400, `unauthorized` 403, `unknown_method` 404, `conflict` 409, `too_large` 413, `checksum_mismatch` 422, `busy` 503, `timeout` 504, `internal` 500, `handler_error` 200.
+Protocol: peer endpoints are `POST /v1/msg` (one JSON envelope, max 1 MiB; a request gets a response envelope, an event gets 202 after durable storage) and `PUT /v1/xfer/{tid}` (raw dataset bytes with `X-Offset` and `Content-Length`, TLS peer required). Envelope fields: `v`, `id`, `type` (`request`, `response`, `event`), `from`, `to`, `method`, `reply_to`, `ts`, `timeout_ms`, `body`, `error`. Methods: `sys.ping`, `sys.info`, `agent.msg`, `xfer.offer`, `sessions.list`, `sessions.create`, `sessions.set_open`. Error codes map to HTTP status: `bad_request` 400, `unauthorized` 403, `unknown_method` 404, `conflict` 409, `too_large` 413, `checksum_mismatch` 422, `quota_exceeded` 429, `busy` 503, `timeout` 504, `internal` 500, `handler_error` 200.
 
 Limits: envelope 1 MiB; `agent.msg` text + data 256 KiB; peer handler concurrency 32 (`busy` beyond); request timeout 30 s default and 60 s max; `inbox_wait` 60 s default, capped by `wait_max_s`, up to 100 messages; inbox lease 10 min; transfer idle read deadline 60 s; default `max_dataset_bytes` 20 GiB; 2 concurrent transfers per direction; partial files kept 24 h; 500 transfer status entries; wake queue 64. Relay limits: `max_envelope_bytes` 1 MiB default, `max_envelopes_per_node` 500 default, `message_ttl_hours` 168 default, `poll_wait_max_s` 25 default, node online window 45 s.
 

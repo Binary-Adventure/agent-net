@@ -1,0 +1,20 @@
+{
+  "name": "pc-a",
+  "listen": "192.168.0.100:7420",
+  "local_api": "127.0.0.1:7422",
+  "data_dir": "data",
+  "incoming_dir": "data/incoming",
+  "share_roots": ["datasets"],
+  "max_dataset_bytes": 21474836480,
+  "opencode_cmd": "C:\\Users\\you\\AppData\\Roaming\\npm\\opencode.cmd",
+  "workspace_dir": "C:\\Users\\you\\workspace",
+  "sessions_file": "sessions.json",
+  "network": {
+    "relay_url": "https://relay.example.net:8443",
+    "relay_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "network_token": "replace-with-relay-network-token",
+    "poll_wait_s": 25
+  },
+  "wait_max_s": 120,
+  "peers": []
+}
