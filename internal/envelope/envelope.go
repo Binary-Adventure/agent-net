@@ -38,6 +38,7 @@ const (
 	CodeConflict         Code = "conflict"
 	CodeTooLarge         Code = "too_large"
 	CodeChecksumMismatch Code = "checksum_mismatch"
+	CodeQuotaExceeded    Code = "quota_exceeded"
 	CodeBusy             Code = "busy"
 	CodeTimeout          Code = "timeout"
 	CodeInternal         Code = "internal"
@@ -91,6 +92,8 @@ func HTTPStatus(code Code) int {
 		return 413
 	case CodeChecksumMismatch:
 		return 422
+	case CodeQuotaExceeded:
+		return 429
 	case CodeBusy:
 		return 503
 	case CodeTimeout:

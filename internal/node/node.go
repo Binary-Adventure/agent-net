@@ -26,6 +26,7 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/identity"
 	"github.com/Binary-Adventure/agent-net/internal/inbox"
 	"github.com/Binary-Adventure/agent-net/internal/localapi"
+	"github.com/Binary-Adventure/agent-net/internal/relay"
 	"github.com/Binary-Adventure/agent-net/internal/sessions"
 	"github.com/Binary-Adventure/agent-net/internal/tools"
 	"github.com/Binary-Adventure/agent-net/internal/xfer"
@@ -56,6 +57,14 @@ type Node struct {
 	apiAddr   string
 	addr      string
 
+	netCfg     *config.NetworkConfig
+	netClient  *relay.Client
+	cancelBg   context.CancelFunc
+	bgWG       sync.WaitGroup
+	netMu      sync.Mutex
+	netNodes   map[string]relay.NodeView
+	netPending map[string]chan *envelope.Envelope
+
 	mu        sync.Mutex
 	handlers  map[string]Handler
 	started   bool
@@ -72,6 +81,10 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 		return nil, errors.New("nil config")
 	}
 	cp := *cfg
+	if cfg.Network != nil {
+		nc := *cfg.Network
+		cp.Network = &nc
+	}
 	config.ApplyDefaults(&cp)
 	if err := cp.Validate(); err != nil {
 		return nil, err
@@ -118,6 +131,19 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 	}
 	if err := checkPeerSubnets(&cp); err != nil {
 		return nil, err
+	}
+	if cp.Network != nil {
+		if ident == nil {
+			return nil, errors.New("config: network requires a node identity (run agentnet init)")
+		}
+		nc, err := relay.NewClient(cp.Network, n.id)
+		if err != nil {
+			return nil, err
+		}
+		n.netCfg = cp.Network
+		n.netClient = nc
+		n.netNodes = map[string]relay.NodeView{}
+		n.netPending = map[string]chan *envelope.Envelope{}
 	}
 	mgr, err := xfer.New(&cp, n.inbox, n, logger)
 	if err != nil {
@@ -178,6 +204,172 @@ func (n *Node) handleOffer(ctx context.Context, from string, body json.RawMessag
 		return nil, envelope.NewError(envelope.CodeUnauthorized, "unknown sender")
 	}
 	return n.xfer.HandleOffer(ctx, from, peer.Name, body)
+}
+
+func (n *Node) updateNetNodes(list []relay.NodeView) {
+	m := make(map[string]relay.NodeView, len(list))
+	for _, v := range list {
+		if v.ID != n.id {
+			m[v.ID] = v
+		}
+	}
+	n.netMu.Lock()
+	n.netNodes = m
+	n.netMu.Unlock()
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (n *Node) networkLoop(ctx context.Context) {
+	if n.netClient == nil {
+		return
+	}
+	pollWait := n.netCfg.PollWaitS
+	joined := false
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if !joined {
+			jctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			nodes, err := n.netClient.Join(jctx, n.cfg.Name)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				n.log.Warn("relay join failed", "relay", n.netCfg.RelayURL, "err", err)
+				if !sleepCtx(ctx, 2*time.Second) {
+					return
+				}
+				continue
+			}
+			n.updateNetNodes(nodes)
+			joined = true
+			n.log.Info("relay joined", "relay", n.netCfg.RelayURL, "nodes", len(nodes))
+		}
+		msgs, err := n.netClient.Poll(ctx, pollWait)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			n.log.Warn("relay poll failed", "relay", n.netCfg.RelayURL, "err", err)
+			joined = false
+			if !sleepCtx(ctx, 2*time.Second) {
+				return
+			}
+			continue
+		}
+		var ackIDs []string
+		for _, raw := range msgs {
+			ok, id := n.handleRelayEnvelope(ctx, raw)
+			if ok && id != "" {
+				ackIDs = append(ackIDs, id)
+			}
+		}
+		if len(ackIDs) > 0 {
+			actx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if _, err := n.netClient.Ack(actx, ackIDs); err != nil {
+				n.log.Warn("relay ack failed", "err", err)
+			}
+			cancel()
+		}
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if nodes, err := n.netClient.Nodes(rctx); err == nil {
+			n.updateNetNodes(nodes)
+		} else if ctx.Err() == nil {
+			n.log.Warn("relay nodes refresh failed", "err", err)
+		}
+		cancel()
+	}
+}
+
+func (n *Node) deliverNetResponse(env *envelope.Envelope) {
+	n.netMu.Lock()
+	ch := n.netPending[env.ReplyTo]
+	n.netMu.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- env:
+	default:
+	}
+}
+
+func (n *Node) handleRelayEnvelope(ctx context.Context, raw json.RawMessage) (bool, string) {
+	var env envelope.Envelope
+	if err := json.Unmarshal(raw, &env); err != nil {
+		n.log.Warn("relay bad envelope", "err", err)
+		return true, ""
+	}
+	if env.Validate() != nil {
+		return true, ""
+	}
+	if env.To != n.id || env.From == n.id || !identity.ValidID(env.From) {
+		return true, env.ID
+	}
+	switch env.Type {
+	case envelope.TypeResponse:
+		n.deliverNetResponse(&env)
+		return true, env.ID
+	case envelope.TypeEvent:
+		_, err := n.executeEnvelope(ctx, env)
+		if err != nil {
+			e := envelope.AsError(err)
+			if e.Code == envelope.CodeInternal || e.Code == envelope.CodeBusy || e.Code == envelope.CodeTimeout {
+				n.log.Warn("relay event failed, will retry", "from", env.From, "method", env.Method, "err", e.Error())
+				return false, env.ID
+			}
+			n.log.Warn("relay event rejected", "from", env.From, "method", env.Method, "err", e.Error())
+		}
+		return true, env.ID
+	case envelope.TypeRequest:
+		res, err := n.executeEnvelope(ctx, env)
+		resp := envelope.Envelope{
+			V:       1,
+			ID:      envelope.NewID(),
+			Type:    envelope.TypeResponse,
+			From:    n.id,
+			To:      env.From,
+			Method:  env.Method,
+			ReplyTo: env.ID,
+			TS:      time.Now().UTC(),
+		}
+		if err != nil {
+			resp.Error = envelope.AsError(err)
+		} else if res != nil {
+			b, merr := json.Marshal(res)
+			if merr != nil {
+				resp.Error = envelope.NewError(envelope.CodeInternal, "encode result: "+merr.Error())
+			} else {
+				resp.Body = b
+			}
+		}
+		rawResp, merr := json.Marshal(resp)
+		if merr != nil {
+			return false, env.ID
+		}
+		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err = n.netSend(sctx, rawResp)
+		cancel()
+		if err != nil {
+			n.log.Warn("relay response send failed", "to", env.From, "err", err)
+			return false, env.ID
+		}
+		return true, env.ID
+	default:
+		return true, env.ID
+	}
 }
 
 func checkLoopbackOnly(c *config.Config) error {
@@ -366,17 +558,64 @@ func (n *Node) PeerName(id string) string {
 			return p.Name
 		}
 	}
+	n.netMu.Lock()
+	v, ok := n.netNodes[id]
+	n.netMu.Unlock()
+	if ok && v.Name != "" {
+		return v.Name
+	}
 	return id
 }
 
 func (n *Node) Peers() []config.Peer {
 	out := make([]config.Peer, len(n.cfg.Peers))
 	copy(out, n.cfg.Peers)
-	return out
+	seen := map[string]bool{}
+	for _, p := range out {
+		if p.ID != "" {
+			seen[p.ID] = true
+		}
+	}
+	n.netMu.Lock()
+	netPeers := make([]config.Peer, 0, len(n.netNodes))
+	for id, v := range n.netNodes {
+		if seen[id] || id == n.id {
+			continue
+		}
+		netPeers = append(netPeers, config.Peer{Name: v.Name, ID: id})
+	}
+	n.netMu.Unlock()
+	sort.Slice(netPeers, func(i, j int) bool {
+		if netPeers[i].Name == netPeers[j].Name {
+			return netPeers[i].ID < netPeers[j].ID
+		}
+		return netPeers[i].Name < netPeers[j].Name
+	})
+	return append(out, netPeers...)
 }
 
 func (n *Node) Resolve(to string) (config.Peer, bool) {
-	return n.cfg.Resolve(to)
+	if p, ok := n.cfg.Resolve(to); ok {
+		return p, true
+	}
+	n.netMu.Lock()
+	defer n.netMu.Unlock()
+	for id, v := range n.netNodes {
+		if id == to {
+			return config.Peer{Name: v.Name, ID: id}, true
+		}
+	}
+	for id, v := range n.netNodes {
+		if v.Name == to {
+			return config.Peer{Name: v.Name, ID: id}, true
+		}
+	}
+	for id, v := range n.netNodes {
+		if strings.EqualFold(v.Name, to) {
+			return config.Peer{Name: v.Name, ID: id}, true
+		}
+	}
+	return config.Peer{}, false
 }
 
 func (n *Node) Inbox() *inbox.Store {
@@ -407,6 +646,9 @@ func (n *Node) LocalAPIAddr() string {
 }
 
 func (n *Node) SendDataset(ctx context.Context, to, path, mailbox, thread, note string) (string, error) {
+	if p, ok := n.Resolve(to); ok && p.Addr == "" {
+		return "", envelope.NewError(envelope.CodeBadRequest, "dataset transfer over relay is not implemented yet")
+	}
 	return n.xfer.Send(ctx, to, path, mailbox, thread, note)
 }
 
@@ -462,7 +704,10 @@ func (n *Node) SessionsList(ctx context.Context, peer string) ([]sessions.PeerSe
 		return []sessions.PeerSessions{local}, nil
 	}
 	out := []sessions.PeerSessions{local}
-	for _, p := range n.cfg.Peers {
+	for _, p := range n.Peers() {
+		if p.ID == n.id {
+			continue
+		}
 		out = append(out, n.queryPeerSessions(ctx, p))
 	}
 	return out, nil
@@ -619,6 +864,13 @@ func (n *Node) emit(ctx context.Context, id, to, method string, body any) error 
 		TimeoutMS: timeoutMS(ctx),
 		Body:      rawBody,
 	}
+	if peer.Addr == "" && n.netClient != nil {
+		raw, err := json.Marshal(env)
+		if err != nil {
+			return envelope.NewError(envelope.CodeInternal, err.Error())
+		}
+		return n.netSend(ctx, raw)
+	}
 	_, status, err := n.do(ctx, peer, env)
 	if err != nil {
 		return err
@@ -649,6 +901,9 @@ func (n *Node) Request(ctx context.Context, to, method string, body any) (json.R
 		TimeoutMS: timeoutMS(ctx),
 		Body:      rawBody,
 	}
+	if peer.Addr == "" && n.netClient != nil {
+		return n.requestNetwork(ctx, env)
+	}
 	out, status, err := n.do(ctx, peer, env)
 	if err != nil {
 		return nil, err
@@ -657,6 +912,62 @@ func (n *Node) Request(ctx context.Context, to, method string, body any) (json.R
 		return nil, envelope.NewError(envelope.CodeInternal, fmt.Sprintf("peer returned HTTP %d for request", status))
 	}
 	return out.Body, nil
+}
+
+func (n *Node) netSend(ctx context.Context, raw json.RawMessage) error {
+	if n.netClient == nil {
+		return envelope.NewError(envelope.CodeInternal, "relay client is not configured")
+	}
+	sctx, cancel := ctx, context.CancelFunc(func() {})
+	if _, ok := ctx.Deadline(); !ok {
+		sctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+	}
+	defer cancel()
+	queued, dup, err := n.netClient.Send(sctx, raw)
+	if err != nil {
+		return err
+	}
+	if queued == 0 && !dup {
+		return envelope.NewError(envelope.CodeInternal, "relay queued 0 envelopes")
+	}
+	return nil
+}
+
+func (n *Node) requestNetwork(ctx context.Context, env envelope.Envelope) (json.RawMessage, error) {
+	waitCtx := ctx
+	cancel := context.CancelFunc(func() {})
+	if _, ok := ctx.Deadline(); !ok {
+		waitCtx, cancel = context.WithTimeout(ctx, time.Duration(env.TimeoutMS)*time.Millisecond)
+	}
+	defer cancel()
+	ch := make(chan *envelope.Envelope, 1)
+	n.netMu.Lock()
+	n.netPending[env.ID] = ch
+	n.netMu.Unlock()
+	defer func() {
+		n.netMu.Lock()
+		delete(n.netPending, env.ID)
+		n.netMu.Unlock()
+	}()
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return nil, envelope.NewError(envelope.CodeInternal, err.Error())
+	}
+	if err := n.netSend(ctx, raw); err != nil {
+		return nil, err
+	}
+	select {
+	case resp := <-ch:
+		if resp.Error != nil {
+			return nil, envelope.NewError(resp.Error.Code, resp.Error.Message)
+		}
+		return resp.Body, nil
+	case <-waitCtx.Done():
+		if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
+			return nil, envelope.NewError(envelope.CodeTimeout, "relay request timeout")
+		}
+		return nil, waitCtx.Err()
+	}
 }
 
 func (n *Node) do(ctx context.Context, peer config.Peer, env envelope.Envelope) (*envelope.Envelope, int, error) {
@@ -792,31 +1103,7 @@ func (n *Node) handleMsg(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, envelope.Envelope{Error: envelope.NewError(envelope.CodeUnauthorized, "unknown sender")})
 		return
 	}
-	n.mu.Lock()
-	h, ok := n.handlers[env.Method]
-	n.mu.Unlock()
-	if !ok {
-		n.writeHandlerError(w, env, envelope.NewError(envelope.CodeUnknownMethod, "unknown method: "+env.Method))
-		return
-	}
-	select {
-	case n.sem <- struct{}{}:
-		defer func() { <-n.sem }()
-	default:
-		n.writeHandlerError(w, env, envelope.NewError(envelope.CodeBusy, "too many concurrent handlers"))
-		return
-	}
-	timeout := envelope.DefaultTimeoutMS
-	if env.TimeoutMS > 0 {
-		timeout = env.TimeoutMS
-	}
-	if timeout > envelope.MaxTimeoutMS {
-		timeout = envelope.MaxTimeoutMS
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(timeout)*time.Millisecond)
-	defer cancel()
-	ctx = context.WithValue(ctx, envIDKey{}, env.ID)
-	res, err := invoke(h, ctx, env.From, env.Body)
+	res, err := n.executeEnvelope(r.Context(), env)
 	if err != nil {
 		n.writeHandlerError(w, env, envelope.AsError(err))
 		return
@@ -845,6 +1132,32 @@ func (n *Node) handleMsg(w http.ResponseWriter, r *http.Request) {
 		TS:      time.Now().UTC(),
 		Body:    resBody,
 	})
+}
+
+func (n *Node) executeEnvelope(parent context.Context, env envelope.Envelope) (any, error) {
+	n.mu.Lock()
+	h, ok := n.handlers[env.Method]
+	n.mu.Unlock()
+	if !ok {
+		return nil, envelope.NewError(envelope.CodeUnknownMethod, "unknown method: "+env.Method)
+	}
+	select {
+	case n.sem <- struct{}{}:
+		defer func() { <-n.sem }()
+	default:
+		return nil, envelope.NewError(envelope.CodeBusy, "too many concurrent handlers")
+	}
+	timeout := envelope.DefaultTimeoutMS
+	if env.TimeoutMS > 0 {
+		timeout = env.TimeoutMS
+	}
+	if timeout > envelope.MaxTimeoutMS {
+		timeout = envelope.MaxTimeoutMS
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Millisecond)
+	defer cancel()
+	ctx = context.WithValue(ctx, envIDKey{}, env.ID)
+	return invoke(h, ctx, env.From, env.Body)
 }
 
 func (n *Node) writeHandlerError(w http.ResponseWriter, req envelope.Envelope, e *envelope.Error) {
@@ -947,6 +1260,17 @@ func (n *Node) Start(ctx context.Context) error {
 			n.log.Error("local api stopped", "err", err)
 		}
 	}()
+	if n.netClient != nil {
+		bgCtx, cancel := context.WithCancel(ctx)
+		n.mu.Lock()
+		n.cancelBg = cancel
+		n.mu.Unlock()
+		n.bgWG.Add(1)
+		go func() {
+			defer n.bgWG.Done()
+			n.networkLoop(bgCtx)
+		}()
+	}
 	go func() {
 		select {
 		case <-ctx.Done():
@@ -1009,7 +1333,11 @@ func (n *Node) Close() {
 		n.mu.Lock()
 		nodeSrv := n.nodeSrv
 		apiSrv := n.apiSrv
+		cancelBg := n.cancelBg
 		n.mu.Unlock()
+		if cancelBg != nil {
+			cancelBg()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if nodeSrv != nil {
@@ -1018,6 +1346,7 @@ func (n *Node) Close() {
 		if apiSrv != nil {
 			_ = apiSrv.Shutdown(ctx)
 		}
+		n.bgWG.Wait()
 		if n.xfer != nil {
 			n.xfer.Close()
 		}

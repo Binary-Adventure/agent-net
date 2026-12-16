@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,19 +18,27 @@ type Peer struct {
 	Addr string `json:"addr"`
 }
 
+type NetworkConfig struct {
+	RelayURL     string `json:"relay_url"`
+	RelayID      string `json:"relay_id"`
+	NetworkToken string `json:"network_token"`
+	PollWaitS    int    `json:"poll_wait_s,omitempty"`
+}
+
 type Config struct {
-	Name            string   `json:"name"`
-	Listen          string   `json:"listen"`
-	LocalAPI        string   `json:"local_api"`
-	DataDir         string   `json:"data_dir"`
-	IncomingDir     string   `json:"incoming_dir,omitempty"`
-	ShareRoots      []string `json:"share_roots,omitempty"`
-	MaxDatasetBytes int64    `json:"max_dataset_bytes,omitempty"`
-	OpencodeCmd     string   `json:"opencode_cmd,omitempty"`
-	WorkspaceDir    string   `json:"workspace_dir,omitempty"`
-	SessionsFile    string   `json:"sessions_file,omitempty"`
-	WaitMaxS        int      `json:"wait_max_s,omitempty"`
-	Peers           []Peer   `json:"peers"`
+	Name            string         `json:"name"`
+	Listen          string         `json:"listen"`
+	LocalAPI        string         `json:"local_api"`
+	DataDir         string         `json:"data_dir"`
+	IncomingDir     string         `json:"incoming_dir,omitempty"`
+	ShareRoots      []string       `json:"share_roots,omitempty"`
+	MaxDatasetBytes int64          `json:"max_dataset_bytes,omitempty"`
+	OpencodeCmd     string         `json:"opencode_cmd,omitempty"`
+	WorkspaceDir    string         `json:"workspace_dir,omitempty"`
+	SessionsFile    string         `json:"sessions_file,omitempty"`
+	Network         *NetworkConfig `json:"network,omitempty"`
+	WaitMaxS        int            `json:"wait_max_s,omitempty"`
+	Peers           []Peer         `json:"peers"`
 }
 
 func Load(path string) (*Config, error) {
@@ -70,6 +79,9 @@ func ApplyDefaults(c *Config) {
 	if c.SessionsFile == "" && c.DataDir != "" {
 		c.SessionsFile = filepath.Join(filepath.Dir(c.DataDir), "sessions.json")
 	}
+	if c.Network != nil && c.Network.PollWaitS == 0 {
+		c.Network.PollWaitS = 25
+	}
 }
 
 func Save(path string, c *Config) error {
@@ -103,6 +115,21 @@ func (c *Config) Validate() error {
 	}
 	if c.MaxDatasetBytes < 0 {
 		return fmt.Errorf("config: max_dataset_bytes must not be negative")
+	}
+	if c.Network != nil {
+		u, err := url.Parse(c.Network.RelayURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("config: network.relay_url must be an https:// URL")
+		}
+		if !identity.ValidID(c.Network.RelayID) {
+			return fmt.Errorf("config: network.relay_id must be a 26-character relay id")
+		}
+		if strings.TrimSpace(c.Network.NetworkToken) == "" {
+			return fmt.Errorf("config: network.network_token is required")
+		}
+		if c.Network.PollWaitS < 0 || c.Network.PollWaitS > 25 {
+			return fmt.Errorf("config: network.poll_wait_s must be between 0 and 25")
+		}
 	}
 	for _, r := range c.ShareRoots {
 		if r == "" {

@@ -48,6 +48,18 @@ func TestValidate(t *testing.T) {
 		{"missing data dir", func(c *Config) { c.DataDir = "" }},
 		{"duplicate peer", func(c *Config) { c.Peers = append(c.Peers, c.Peers[0]) }},
 		{"negative wait max", func(c *Config) { c.WaitMaxS = -1 }},
+		{"bad relay url", func(c *Config) {
+			c.Network = &NetworkConfig{RelayURL: "http://relay:8443", RelayID: testPeerID, NetworkToken: "t"}
+		}},
+		{"bad relay id", func(c *Config) {
+			c.Network = &NetworkConfig{RelayURL: "https://relay:8443", RelayID: "bad", NetworkToken: "t"}
+		}},
+		{"missing relay token", func(c *Config) {
+			c.Network = &NetworkConfig{RelayURL: "https://relay:8443", RelayID: testPeerID}
+		}},
+		{"relay poll wait too big", func(c *Config) {
+			c.Network = &NetworkConfig{RelayURL: "https://relay:8443", RelayID: testPeerID, NetworkToken: "t", PollWaitS: 60}
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
