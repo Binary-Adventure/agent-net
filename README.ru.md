@@ -1,6 +1,6 @@
 # agent-net
 
-agent-net соединяет агентов OpenCode в двух LAN-воркспейсах напрямую, peer-to-peer: демон на Go только со стандартной библиотекой, взаимный TLS, надёжный файловый инбокс и возобновляемая передача датасетов с проверкой SHA-256, плюс stdio MCP-сервер с 11 инструментами.
+agent-net соединяет агентов OpenCode в двух LAN-воркспейсах напрямую, peer-to-peer: демон на Go только со стандартной библиотекой, взаимный TLS, надёжный файловый инбокс и возобновляемая передача датасетов с проверкой SHA-256, плюс stdio MCP-сервер с 11 инструментами; тот же бинарник запускает ещё и отдельный relay-сервер (хаб).
 
 [![ci](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml/badge.svg)](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![go 1.22](https://img.shields.io/badge/go-1.22-00ADD8.svg)](go.mod)
 
@@ -20,22 +20,25 @@ agent-net соединяет агентов OpenCode в двух LAN-воркс�
 - Возобновляемая передача датасетов: один файл или каталог, упакованный в детерминированный tar; только из `share_roots`, проверка SHA-256, безопасная распаковка, лимит по умолчанию 20 GiB, 2 одновременные передачи в каждом направлении.
 - Stdio MCP-сервер `agentnet mcp -c config.json` с 11 инструментами; OpenCode запускает его на каждую сессию.
 - Реестр сессий `sessions.json` с открытыми и закрытыми сессиями, принятием существующей сессии OpenCode по id или заголовку, автосозданием сессии на бесплатной DeepSeek V4.1 Flash и пробуждением через `opencode api`.
-- CLI `version | init | info | trust | run | mcp | send | wait`; `agentnet version` печатает `agentnet <version> <os>/<arch>`.
+- CLI `version | init | info | trust | run | mcp | relay | send | wait`; `agentnet version` печатает `agentnet <version> <os>/<arch>`, а `agentnet relay -c relay.json` запускает relay-сервер (`-print-id` создаёт или загружает идентичность relay, печатает 26-символьный `relay_id` и завершается).
 - Тесты запускаются через `go test -race ./...`; `.github/workflows/ci.yml` выполняет `go vet ./...` и `go test -race ./...` на Ubuntu с Go 1.22.
 - Релизные сборки: `.github/workflows/release.yml` на теге `v*` выполняет `go vet ./...` и `go test -race ./...`, кросс-компилирует stripped-сборки под `windows/amd64` (`agentnet-windows-amd64.zip`: `agentnet.exe`, `agentnet.bat`, `agentnet-autostart.ps1`, `LICENSE`, `GO-LICENSE`) и `linux/amd64` (`agentnet-linux-amd64.tar.gz`: `agentnet`, `LICENSE`, `GO-LICENSE`), пишет `SHA256SUMS` и создаёт GitHub Release через `gh`.
 - Установщики: `scripts/install.ps1` и `scripts/install.sh` скачивают последний релизный архив вместе с `SHA256SUMS`, проверяют SHA-256 и ставят бинарник (`%LOCALAPPDATA%\agentnet` и пользовательский PATH в Windows, `~/.local/bin` в Linux).
+- Relay-сервер `agentnet relay -c relay.json`: при первом запуске создаёт самоподписанную TLS-идентичность Ed25519 и обслуживает сетевой HTTP API с общим `network_token`, складывает офлайн-конверты на диск с очисткой по TTL и квотой на узел; тесты в `internal/relay/relay_test.go` (join, send, poll, ack, broadcast, авторизация, лимиты, TTL, закреплённый relay ID).
+- Деплой relay: `.github/workflows/deploy-relay.yml` — ручной workflow `workflow_dispatch` (параметр `listen`, по умолчанию `0.0.0.0:8443`), который собирает stripped-бинарник linux/amd64, копирует его на VPS по SSH, создаёт `relay.json` с `VPS_RELAY_TOKEN`, если файла ещё нет, ставит и перезапускает systemd-юнит `agentnet-relay.service` и печатает `relay_id`; секреты репозитория `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_RELAY_TOKEN`, необязательный `VPS_PORT` (по умолчанию 22), необязательная переменная `VPS_APP_DIR` (по умолчанию `/opt/agentnet-relay`).
 
 Не сделано:
 
 - Нет удалённой оболочки: сообщение `command` — это текст, с которым принимающий агент работает по правилам своего `AGENTS.md`; эндпоинта для выполнения команд нет.
-- Только LAN: нет обнаружения пиров (пиры — статические записи в конфиге; используйте DHCP-резервирование на роутере) и нет обхода WAN или NAT.
-- Нет брокера, очереди как сервиса и синхронизации/зеркалирования: один демон на машину, и каждый вызов `dataset_send` отправляет один файл или каталог.
+- Peer-режим только LAN: нет обнаружения пиров (пиры — статические записи в конфиге; используйте DHCP-резервирование на роутере) и нет обхода WAN или NAT.
+- Нет клиента relay для узлов: узлы пока не подключаются к relay и не отправляют через сеть конверты и датасеты; LAN-режим не изменился.
+- Нет синхронизации/зеркалирования: каждый вызов `dataset_send` отправляет один файл или каталог, а relay-сервер хранит только конверты, не потоки датасетов.
 - Это не Go-библиотека: все пакеты лежат в `internal/`; интерфейс — бинарник и MCP-сервер.
 - Пробуждение через `opencode api` проверено вживую в обоих воркспейсах, включая автосозданные сессии на бесплатной модели и явный выбор сессии.
 
 ## Запуск
 
-Требуется: Go 1.22 или новее (`go.mod`) для сборки из исходников; готовые бинарники для `windows/amd64` и `linux/amd64` публикуются в GitHub Releases, а однострочные установщики скачивают их с GitHub (нужен доступ к GitHub). Две машины в одной подсети LAN, TCP-порт из `listen` доступен на каждой (пример `:7420`; откройте его в фаерволе) и свободный TCP `127.0.0.1:7422` для локального API. Пакетные и PowerShell-скрипты в `scripts/` рассчитаны на Windows; CI запускает тесты на Ubuntu. OpenCode CLI с `opencode api` нужен только для пробуждения сессий (`opencode_cmd`); без него сообщения ждут в инбоксе, пока агент не вызовет `inbox_wait`. Внешние сервисы, база данных и сторонние зависимости Go не используются.
+Требуется: Go 1.22 или новее (`go.mod`) для сборки из исходников; готовые бинарники для `windows/amd64` и `linux/amd64` публикуются в GitHub Releases, а однострочные установщики скачивают их с GitHub (нужен доступ к GitHub). Две машины в одной подсети LAN, TCP-порт из `listen` доступен на каждой (пример `:7420`; откройте его в фаерволе) и свободный TCP `127.0.0.1:7422` для локального API. Пакетные и PowerShell-скрипты в `scripts/` рассчитаны на Windows; CI запускает тесты на Ubuntu. OpenCode CLI с `opencode api` нужен только для пробуждения сессий (`opencode_cmd`); без него сообщения ждут в инбоксе, пока агент не вызовет `inbox_wait`. Relay-серверу нужен доступный TCP-порт (по умолчанию `8443`) и общий `network_token`; вместо доменного имени он использует самоподписанную TLS-идентичность. Внешние сервисы, база данных и сторонние зависимости Go не используются.
 
 Установка последнего релиза одной командой:
 
@@ -79,6 +82,17 @@ rem ждите сообщения из инбокса до 30 с; печатае
 agentnet.exe wait -c config.json -timeout 30
 ```
 
+Relay-сервер на ПК (отдельно от LAN-пиров):
+
+```bat
+rem скопируйте конфиг relay и задайте длинный случайный network_token
+copy relay.example.json relay.json
+rem запустите relay; он печатает relay_id и работает в переднем плане до остановки по Ctrl+C
+agentnet.exe relay -c relay.json
+```
+
+По умолчанию relay слушает `0.0.0.0:8443` и при первом запуске создаёт идентичность Ed25519 в `identity_dir`; домен не нужен, потому что клиенты закрепляют 26-символьный `relay_id`. Откройте порт прослушивания в фаерволе Windows; за NAT пробросьте порт на роутере. `agentnet.exe relay -c relay.json -print-id` при необходимости создаёт идентичность, печатает `relay_id` и завершается. Чтобы разместить relay на VPS, запустите вручную workflow `deploy-relay` (`.github/workflows/deploy-relay.yml`); подробности — в разделе Relay-сервер в «Как устроено».
+
 ## Реальный вывод
 
 ```text
@@ -95,6 +109,8 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 | Датасет: один файл | Любой обычный файл внутри `share_roots`, передаётся потоком как есть, с возобновлением по `X-Offset` и проверкой SHA-256 | `internal/node/xfer_test.go` (круговой тест файла и каталога, возобновление после обрыва, несовпадение контрольной суммы, небезопасный tar, путь вне share_roots, превышение размера) |
 | Датасет: каталог | Несжатый детерминированный tar через `archive/tar`: отсортированный обход, только обычные файлы и каталоги, фиксированные права и mtime | `internal/xfer/xfer_test.go` (`TestPackDirDeterministicAndExtract`), тесты небезопасного tar в `internal/node/xfer_test.go` |
 | Сессия OpenCode | Запись в `sessions.json`; HTTP API OpenCode CLI через `opencode api` (`POST /api/session`, `POST /api/session/{id}/prompt`, `GET /api/session`) | `internal/sessions/sessions_test.go` с фейковым runner; живое создание, закрытие и список в одном воркспейсе |
+| Join в relay | JSON-тело `POST /v1/relay/join` `{id, name}`; `id` — 26-символьный ID узла, `name` до 64 символов | `internal/relay/relay_test.go` (`TestJoinSendPollAckBroadcast`) |
+| Конверт relay | JSON-конверт (`v` 1, `id` из 32 hex-символов, `type` request/response/event, `from` — 26-символьный ID узла, совпадающий с `X-Agentnet-Node`, если заголовок задан, `to` — ID узла или `*` для broadcast); не больше `max_envelope_bytes`, по умолчанию 1 MiB | `internal/relay/relay_test.go` (`TestJoinSendPollAckBroadcast`, `TestRelayAuthLimitsAndTTL`) |
 
 Всё, чего здесь нет, не принимается.
 
@@ -146,10 +162,29 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 - `session_open` — пометить сессию открытой, при необходимости приняв существующую сессию OpenCode в реестр.
 - `session_close` — пометить сессию закрытой, чтобы входящие сообщения её пропускали.
 
+### Relay-сервер
+
+`agentnet relay -c relay.json` запускает отдельный хаб, который копит конверты для узлов, обращающихся к нему по HTTPS. Он не читает `config.json`; его конфиг содержит поля из `relay.example.json`. При первом запуске он создаёт самоподписанную идентичность Ed25519 в `identity_dir` (`node.key`, `node.crt`) и использует её для TLS 1.3; домен не нужен, потому что клиент закрепляет 26-символьный `relay_id`, вычисленный так же, как ID узла. `-print-id` создаёт или загружает идентичность, печатает `relay_id` и завершается. Запросы авторизуются через `Authorization: Bearer <network_token>`, а ID узла-отправителя передаётся в теле; клиентские сертификаты relay не запрашивает.
+
+HTTP API на TLS-листенере:
+
+- `GET /v1/relay/info` — возвращает `relay_id`, `version` и `proto`; токен не нужен.
+- `POST /v1/relay/join` — тело `{id, name}` с 26-символьным ID узла и именем до 64 символов; регистрирует или обновляет узел и возвращает `relay_id` и список узлов.
+- `GET /v1/relay/nodes` — известные узлы с `online` (виден в течение 45 с) и `last_seen`.
+- `POST /v1/relay/send` — тело — один JSON-конверт: `v` должен быть 1, `id` — 32 hex-символа в нижнем регистре, `type` — `request`, `response` или `event`, `from` — 26-символьный ID узла, `to` — ID узла или `*`. Если задан заголовок `X-Agentnet-Node`, `from` должен с ним совпадать. Повторный id конверта не ставится в очередь ещё раз; ответ — `{queued, duplicate}`. Тело больше `max_envelope_bytes` получает 413 `too_large`; переполненная очередь получателя — 429 `quota_exceeded`.
+- `GET /v1/relay/poll?node=&wait=` — узел должен быть зарегистрирован через join; ждёт до `wait` секунд (по умолчанию и максимум `poll_wait_max_s`, 25) накопленные конверты и возвращает `{messages}`. Конверты лежат на диске до ack, поэтому неподтверждённые возвращаются при следующем poll.
+- `POST /v1/relay/ack` — тело `{node, ids}`; удаляет указанные файлы конвертов и возвращает `{acked}`.
+
+Все эндпоинты, кроме `info`, требуют bearer-токен; без токена или с неверным токеном — 401 `unauthorized`, на некорректные данные — 400 `bad_request`. Накопленные конверты — это файлы в `<data_dir>/spool/<recipient-id>/<envelope-id>.json`, запись идёт через временный файл и переименование; каждый живёт `message_ttl_hours` часов (по умолчанию 168), просроченные удаляются при старте, раз в минуту и при чтении или записи очереди, а очередь каждого получателя ограничена `max_envelopes_per_node` (по умолчанию 500). Реестр узлов — `<data_dir>/nodes.json`.
+
+Клиента relay для узлов пока нет: в этом репозитории нет кода, который подключается к relay, отправляет через него конверты или передаёт через него датасеты, и LAN peer-режим не изменился. Relay копит только конверты и не имеет эндпоинта потоковой передачи датасетов.
+
+Деплой на VPS без домена: `.github/workflows/deploy-relay.yml` запускается вручную (`workflow_dispatch`) с параметром `listen` (по умолчанию `0.0.0.0:8443`). Он собирает stripped-бинарник linux/amd64, копирует его через scp в `VPS_APP_DIR` (по умолчанию `/opt/agentnet-relay`), создаёт там `relay.json` из параметра и `VPS_RELAY_TOKEN`, только если файла ещё нет, ставит systemd-юнит `agentnet-relay.service` (`agentnet relay -c <VPS_APP_DIR>/relay.json`, перезапуск при сбое), включает и перезапускает его и печатает `relay_id`. Обязательные секреты репозитория — `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` и `VPS_RELAY_TOKEN`; `VPS_PORT` (по умолчанию 22) необязателен, `VPS_APP_DIR` — необязательная переменная репозитория. Идентичность остаётся самоподписанной и закрепляется по `relay_id`; откройте порт relay в фаерволе VPS.
+
 ## Настройка и структура
 
 <details>
-<summary>Поля конфига, регистрация MCP в OpenCode, протокол и структура данных</summary>
+<summary>Поля конфига, конфиг relay, регистрация MCP в OpenCode, протокол и структура данных</summary>
 
 Поля конфига (`config.example.json`):
 
@@ -165,6 +200,17 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 - `sessions_file` — по умолчанию `sessions.json` рядом с `data_dir`.
 - `wait_max_s` — предел для таймаутов `inbox_wait`; по умолчанию `120`.
 - `peers` — список `{name, id, addr}`; `id` — 26-символьный ID узла, `addr` — `IP:port`.
+
+Поля конфига relay (`relay.example.json`):
+
+- `listen` — адрес TLS-листенера; по умолчанию `0.0.0.0:8443`.
+- `data_dir` — spool, реестр узлов и каталог идентичности по умолчанию; по умолчанию `relay-data`.
+- `identity_dir` — каталог TLS-идентичности relay; по умолчанию `<data_dir>/identity`.
+- `network_token` — обязательный общий секрет; клиенты передают его как `Authorization: Bearer <network_token>`.
+- `message_ttl_hours` — время жизни конверта в часах; по умолчанию `168`.
+- `max_envelopes_per_node` — предел очереди одного получателя; по умолчанию `500`, при переполнении 429.
+- `max_envelope_bytes` — предел размера конверта; по умолчанию `1048576` (1 MiB), при превышении 413.
+- `poll_wait_max_s` — предел ожидания для `GET /v1/relay/poll`; по умолчанию `25`.
 
 Регистрация MCP в OpenCode V2 через `mcp.servers` (укажите путь к собранному бинарнику и конфигу):
 
@@ -184,7 +230,7 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 
 Протокол: эндпоинты пиров — `POST /v1/msg` (один JSON-конверт, максимум 1 MiB; на request приходит response-конверт, на event — 202 после надёжной записи) и `PUT /v1/xfer/{tid}` (сырые байты датасета с `X-Offset` и `Content-Length`, требуется TLS-пир). Поля конверта: `v`, `id`, `type` (`request`, `response`, `event`), `from`, `to`, `method`, `reply_to`, `ts`, `timeout_ms`, `body`, `error`. Методы: `sys.ping`, `sys.info`, `agent.msg`, `xfer.offer`, `sessions.list`, `sessions.create`, `sessions.set_open`. Коды ошибок и HTTP-статусы: `bad_request` 400, `unauthorized` 403, `unknown_method` 404, `conflict` 409, `too_large` 413, `checksum_mismatch` 422, `busy` 503, `timeout` 504, `internal` 500, `handler_error` 200.
 
-Лимиты: конверт 1 MiB; `agent.msg` текст + данные 256 KiB; одновременных обработчиков у пира 32 (дальше `busy`); таймаут запроса 30 с по умолчанию и 60 с максимум; `inbox_wait` 60 с по умолчанию, ограничен `wait_max_s`, до 100 сообщений; аренда в инбоксе 10 мин; дедлайн простоя на чтение передачи 60 с; `max_dataset_bytes` по умолчанию 20 GiB; 2 одновременные передачи в каждом направлении; частичные файлы хранятся 24 ч; 500 записей статусов передачи; очередь пробуждений 64.
+Лимиты: конверт 1 MiB; `agent.msg` текст + данные 256 KiB; одновременных обработчиков у пира 32 (дальше `busy`); таймаут запроса 30 с по умолчанию и 60 с максимум; `inbox_wait` 60 с по умолчанию, ограничен `wait_max_s`, до 100 сообщений; аренда в инбоксе 10 мин; дедлайн простоя на чтение передачи 60 с; `max_dataset_bytes` по умолчанию 20 GiB; 2 одновременные передачи в каждом направлении; частичные файлы хранятся 24 ч; 500 записей статусов передачи; очередь пробуждений 64. Лимиты relay: `max_envelope_bytes` по умолчанию 1 MiB, `max_envelopes_per_node` 500, `message_ttl_hours` 168, `poll_wait_max_s` 25, окно онлайна узла 45 с.
 
 Структура данных:
 
@@ -199,6 +245,10 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
   .meta/<tid>.json          запись о полученном датасете
   <peer-name>/<name>        готовый файл или распакованный каталог
 <sessions_file>             реестр sessions.json
+<relay data_dir>/
+  spool/<recipient-id>/<envelope-id>.json накопленные конверты до ack или TTL
+  nodes.json                реестр подключённых узлов
+  identity/node.key, node.crt TLS-идентичность relay (identity_dir по умолчанию)
 ```
 
 </details>
@@ -209,6 +259,7 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 - Если `opencode_cmd` — это путь к `.cmd` или `.bat`, а рядом нет `node_modules\@opencode\cli\bin\opencode.exe`, инструменты сессий падают с ошибкой об отсутствии соседнего файла. Обход: укажите в `opencode_cmd` путь к `opencode.exe`. <!-- internal/sessions/opencode.go: resolveExecutable -->
 - Если в очереди накапливается больше 64 пробуждений, пока обработчик занят, новые пробуждения отбрасываются с предупреждением в логе. Сообщения остаются в инбоксе, но сессия не получит для них промпт, пока агент не вызовет `inbox_wait`. Обход: держите в воркспейсе цикл с `inbox_wait`. <!-- internal/sessions/manager.go: Manager.Notify -->
 - Если вызов `opencode api` для пробуждения падает или не укладывается в таймаут (20 с на промпт, 25 с на создание сессии), демон пишет предупреждение в лог, а сообщение остаётся в инбоксе без новой попытки. Обход: вызывайте `inbox_wait` в цикле или исправьте `opencode_cmd` и отправьте сообщение снова. <!-- internal/sessions/manager.go: Manager.handleWake, promptEntry, Create -->
+- Если `relay.json` уже существует в `VPS_APP_DIR`, новый параметр `listen` в workflow `deploy-relay` игнорируется: workflow создаёт файл, только когда его нет. Обход: отредактируйте `relay.json` на VPS и перезапустите `agentnet-relay.service`. <!-- .github/workflows/deploy-relay.yml: Deploy to VPS step -->
 
 ## Лицензия
 
