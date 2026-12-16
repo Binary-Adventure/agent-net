@@ -1,6 +1,6 @@
 # agent-net
 
-agent-net connects OpenCode agents in two LAN workspaces peer to peer: a stdlib-only Go daemon with mutual TLS, a durable file inbox and resumable SHA-256 dataset transfer, plus a stdio MCP server exposing 11 tools; an optional relay hub carries messages and session RPC between nodes.
+agent-net connects OpenCode agents in two LAN workspaces peer to peer: a stdlib-only Go daemon with mutual TLS, a durable file inbox and resumable SHA-256 dataset transfer, plus a stdio MCP server exposing 11 tools; an optional relay hub carries messages, session RPC and dataset blobs between nodes.
 
 [![ci](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml/badge.svg)](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![go 1.22](https://img.shields.io/badge/go-1.22-00ADD8.svg)](go.mod)
 
@@ -17,23 +17,22 @@ Working:
 - Daemon `agentnet run` on the LAN listen address (example `192.168.0.100:7420`) with TLS 1.3 mutual authentication from Ed25519 self-signed node identities; peer addresses must be in the listen subnet.
 - Local API on `127.0.0.1:7422` with a bearer token rewritten at each daemon start and a `Host` check.
 - Durable file inbox with mailboxes, 10-minute leases, long-poll `inbox_wait`, `inbox_ack` and thread filters.
-- Resumable dataset transfer over LAN peers of one file or a directory packed as a deterministic tar, restricted to `share_roots`, verified by SHA-256, extracted safely, 20 GiB default cap, 2 concurrent transfers per direction.
+- Resumable dataset transfer of one file or a directory packed as a deterministic tar over LAN peers or through the relay as a resumable blob, restricted to `share_roots`, verified by SHA-256, extracted safely, 20 GiB default cap, 2 concurrent transfers per direction.
 - Stdio MCP server `agentnet mcp -c config.json` with 11 tools; OpenCode launches it per session.
 - Session registry `sessions.json` with open and closed sessions, adoption of an existing OpenCode session by id or title, auto-creation of a free DeepSeek V4.1 Flash session, and wake through `opencode api`.
 - CLI `version | init | info | trust | run | mcp | relay | send | wait`; `agentnet version` prints `agentnet <version> <os>/<arch>`, and `agentnet relay -c relay.json` starts the relay hub (`-print-id` initializes or loads the relay identity, prints the 26-character `relay_id` and exits).
 - Tests under `go test -race ./...`; `.github/workflows/ci.yml` runs `go vet ./...` and `go test -race ./...` on Ubuntu with Go 1.22.
 - Release builds: `.github/workflows/release.yml` runs `go vet ./...` and `go test -race ./...` on a `v*` tag, cross-builds stripped `windows/amd64` (`agentnet-windows-amd64.zip`: `agentnet.exe`, `agentnet.bat`, `agentnet-autostart.ps1`, `LICENSE`, `GO-LICENSE`) and `linux/amd64` (`agentnet-linux-amd64.tar.gz`: `agentnet`, `LICENSE`, `GO-LICENSE`), writes `SHA256SUMS` and creates a GitHub Release with `gh`.
 - Installers: `scripts/install.ps1` and `scripts/install.sh` download the latest release asset with `SHA256SUMS`, verify SHA-256 and install the binary (`%LOCALAPPDATA%\agentnet` plus the user PATH on Windows, `~/.local/bin` on Linux).
-- Relay hub `agentnet relay -c relay.json`: creates an Ed25519 self-signed TLS identity on first run and serves the network HTTP API with a shared `network_token`, spooling offline envelopes on disk with TTL cleanup and a per-node quota; tests in `internal/relay/relay_test.go` (join, send, poll, ack, broadcast, auth, limits, TTL, pinned relay ID).
+- Relay hub `agentnet relay -c relay.json`: creates an Ed25519 self-signed TLS identity on first run and serves the network HTTP API with a shared `network_token`, spooling offline envelopes and storing resumable dataset blobs on disk with TTL cleanup, a per-node envelope quota, and per-blob and total blob storage caps; tests in `internal/relay/relay_test.go` (join, send, poll, ack, broadcast, auth, limits, TTL, pinned relay ID, blob upload/resume/download/delete, blob quota and cleanup).
 - Relay deploy: `.github/workflows/deploy-relay.yml` is a manual `workflow_dispatch` workflow (input `listen`, default `0.0.0.0:8443`) that builds a stripped linux/amd64 binary, copies it to a VPS over SSH, creates `relay.json` with `VPS_RELAY_TOKEN` if missing, installs and restarts the systemd unit `agentnet-relay.service`, and prints `relay_id`; repository secrets `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_RELAY_TOKEN`, optional `VPS_PORT` (default 22), optional variable `VPS_APP_DIR` (default `/opt/agentnet-relay`).
-- Network mode: an optional `network` config block makes `agentnet run` join the relay, long-poll it, merge relay nodes with LAN peers, route `msg_send` and synchronous `sys.info`/`sessions.*` requests through the relay, feed incoming `agent.msg` into the local inbox and wake bridge, and ack processed envelopes; offline nodes get spooled envelopes on reconnect; tests in `internal/node/network_test.go` (message/reply, `sys.info` and `sessions.list` RPC, offline spool, identity required).
+- Network mode: an optional `network` config block makes `agentnet run` join the relay, long-poll it, merge relay nodes with LAN peers, route `msg_send` and synchronous `sys.info`/`sessions.*` requests through the relay, transfer datasets as resumable relay blobs, feed incoming `agent.msg` into the local inbox and wake bridge, and ack processed envelopes; offline nodes get spooled envelopes on reconnect; tests in `internal/node/network_test.go` (message/reply, `sys.info` and `sessions.list` RPC, offline spool, file and directory datasets over relay, identity required).
 
 Not built:
 
 - No remote shell: a `command` message is text the receiving agent acts on under its own `AGENTS.md` rules; there is no exec endpoint.
 - No discovery: LAN peers are static config entries (use DHCP reservations on the router); nodes on different networks reach each other only through the relay, not directly.
-- No dataset transfer over relay: `dataset_send` to a network node returns `bad_request` with `dataset transfer over relay is not implemented yet`; LAN dataset transfer is unchanged.
-- No sync/mirror: each `dataset_send` sends one file or directory, and the relay hub spools envelopes only, not dataset streams.
+- No sync/mirror: each `dataset_send` sends one file or directory to one peer; folders are not kept in sync.
 - Not a Go library: all packages live under `internal/`; the binary and MCP server are the interface.
 - Wake through `opencode api` is live-tested in both workspaces, including auto-created free-model sessions and explicit session targeting.
 
@@ -125,7 +124,8 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 | OpenCode session | Entry in `sessions.json`; OpenCode CLI HTTP API through `opencode api` (`POST /api/session`, `POST /api/session/{id}/prompt`, `GET /api/session`) | `internal/sessions/sessions_test.go` with a fake runner; live create, close and list on one workspace |
 | Relay join | JSON `POST /v1/relay/join` body `{id, name}`; `id` is a 26-character node ID, `name` up to 64 characters | `internal/relay/relay_test.go` (`TestJoinSendPollAckBroadcast`) |
 | Relay envelope | JSON envelope (`v` 1, 32-hex `id`, `type` request/response/event, `from` 26-character node ID matching `X-Agentnet-Node` when that header is set, `to` node ID or `*` for broadcast); max `max_envelope_bytes`, default 1 MiB | `internal/relay/relay_test.go` (`TestJoinSendPollAckBroadcast`, `TestRelayAuthLimitsAndTTL`) |
-| Node network client | Optional `network` block from `config.network.example.json` (`relay_url`, `relay_id`, `network_token`, `poll_wait_s`); envelope events and synchronous RPC over the relay | `internal/node/network_test.go` (message/reply, `sys.info` and `sessions.list` RPC, offline spool on reconnect, identity required) |
+| Node network client | Optional `network` block from `config.network.example.json` (`relay_url`, `relay_id`, `network_token`, `poll_wait_s`); envelope events, synchronous RPC and dataset offers over the relay | `internal/node/network_test.go` (message/reply, `sys.info` and `sessions.list` RPC, offline spool on reconnect, file and directory dataset round trip over relay, identity required) |
+| Relay blob | Raw dataset bytes at `PUT`/`GET`/`DELETE /v1/relay/blob/{tid}` (`tid` 32 lowercase hex); `PUT` with `X-Offset` and `Content-Length` resumes from a 409 `X-Offset`, `GET` streams from the request's `X-Offset`; max `max_blob_bytes` default 20 GiB, total `max_blob_storage_bytes` default 40 GiB | `internal/relay/relay_test.go` (`TestBlobUploadResumeDownloadQuotaCleanup`) |
 
 Anything not listed is not accepted.
 
@@ -149,9 +149,11 @@ A remote `command` is only a message: there is no remote execution. Incoming tex
 
 `dataset_send` resolves the path through symlinks and rejects anything outside `share_roots` with `unauthorized`. A regular file is sent as is; a directory is packed into `<data_dir>/staging/<statusID>.tar` as a deterministic tar (sorted walk, fixed modes and mtime, no uid/gid/uname). The sender hashes the result with SHA-256 and computes the wire id `tid` as the hex of the first 16 bytes of `SHA-256(content SHA-256 || receiver ID || name)`, so resending the same dataset after a crash resumes the same transfer.
 
-The sender calls `xfer.offer` with `{tid, name, kind, size, sha256, mailbox, thread, note}` and gets `{accept, offset}`, then streams `PUT /v1/xfer/{tid}` from that offset with an `X-Offset` header. Network errors are retried after 2, 4, 8, 16 and 32 s, re-offering to pick up the current offset. The receiver checks that the peer is trusted, size fits `max_dataset_bytes`, the name is one safe path element, and `X-Offset` equals the current partial size (else 409 with the current offset). Bytes are appended to `<incoming_dir>/.partial/<tid>` with a 60 s idle read deadline refreshed per 1 MiB read and no total timeout. On completion the receiver verifies the SHA-256 over the whole file, then moves a file to `<incoming_dir>/<peer-name>/<name>` or extracts a tar to `<incoming_dir>/<peer-name>/<name>/`, adding a `-<tid[:8]>` suffix on collision. Tar extraction accepts only regular files and directories, rejecting absolute paths, `..`, links and special files, and stops if extracted bytes exceed the declared size. The receiver writes `.meta/<tid>.json` and delivers an inbox message of kind `dataset` with the path, size, SHA-256 and note. Partial files older than 24 h are removed at startup.
+For a LAN peer, the sender calls `xfer.offer` with `{tid, name, kind, size, sha256, mailbox, thread, note}` and gets `{accept, offset}`, then streams `PUT /v1/xfer/{tid}` from that offset with an `X-Offset` header. Network errors are retried after 2, 4, 8, 16 and 32 s, re-offering to pick up the current offset. The receiver checks that the peer is trusted, size fits `max_dataset_bytes`, the name is one safe path element, and `X-Offset` equals the current partial size (else 409 with the current offset). Bytes are appended to `<incoming_dir>/.partial/<tid>` with a 60 s idle read deadline refreshed per 1 MiB read and no total timeout. On completion the receiver verifies the SHA-256 over the whole file, then moves a file to `<incoming_dir>/<peer-name>/<name>` or extracts a tar to `<incoming_dir>/<peer-name>/<name>/`, adding a `-<tid[:8]>` suffix on collision. Tar extraction accepts only regular files and directories, rejecting absolute paths, `..`, links and special files, and stops if extracted bytes exceed the declared size. The receiver writes `.meta/<tid>.json` and delivers an inbox message of kind `dataset` with the path, size, SHA-256 and note. Partial files older than 24 h are removed at startup.
 
 Two transfers run concurrently per direction; extra outgoing transfers queue and extra incoming ones get `busy`. `transfer_status` reads progress from memory (up to 500 entries, lost on daemon restart); `dataset_list` reads received records from disk.
+
+For a relay node the same packed file or tar is uploaded as a resumable blob on the relay and announced with an `xfer.blob` event; see Network mode.
 
 ### Sessions and wake
 
@@ -169,7 +171,7 @@ When `opencode_cmd` ends in `.cmd` or `.bat`, the runner resolves `node_modules\
 - `msg_send` — send a message, command or reply to a LAN peer or relay node; optional `thread`, `reply_to`, `data` and `session` target (`id`, `name` or `new`).
 - `inbox_wait` — block for messages in a mailbox (optionally one thread), leasing them for 10 minutes; returns up to `max` messages (default 10, cap 100).
 - `inbox_ack` — delete handled messages by id.
-- `dataset_send` — queue a file or directory from `share_roots` for transfer to a LAN peer; returns `transfer_id` immediately, and rejects a network node with `bad_request` (`dataset transfer over relay is not implemented yet`).
+- `dataset_send` — queue a file or directory from `share_roots` for transfer to a LAN peer or relay node; returns `transfer_id` immediately.
 - `transfer_status` — list outgoing and incoming transfers, or one by `transfer_id`, with `bytes`, `total`, `state` and `error`.
 - `dataset_list` — datasets received from peers.
 - `sessions_list` — local, LAN peer and relay node session registries, optionally for one `peer`.
@@ -179,7 +181,7 @@ When `opencode_cmd` ends in `.cmd` or `.bat`, the runner resolves `node_modules\
 
 ### Relay hub
 
-`agentnet relay -c relay.json` runs a separate hub that spools envelopes between nodes that talk to it over HTTPS. It does not read `config.json`; its own config has the fields of `relay.example.json`. On first run it creates an Ed25519 self-signed identity in `identity_dir` (`node.key`, `node.crt`) and uses it for TLS 1.3; no domain is needed because a client pins the 26-character `relay_id`, derived the same way as a node ID. `-print-id` initializes or loads the identity, prints the `relay_id` and exits. Requests are authenticated by `Authorization: Bearer <network_token>` and a sender's node ID travels in the payload; the relay does not ask for client certificates.
+`agentnet relay -c relay.json` runs a separate hub that spools envelopes and stores dataset blobs between nodes that talk to it over HTTPS. It does not read `config.json`; its own config has the fields of `relay.example.json`. On first run it creates an Ed25519 self-signed identity in `identity_dir` (`node.key`, `node.crt`) and uses it for TLS 1.3; no domain is needed because a client pins the 26-character `relay_id`, derived the same way as a node ID. `-print-id` initializes or loads the identity, prints the `relay_id` and exits. Requests are authenticated by `Authorization: Bearer <network_token>` and a sender's node ID travels in the payload; the relay does not ask for client certificates.
 
 HTTP API on the TLS listener:
 
@@ -189,10 +191,13 @@ HTTP API on the TLS listener:
 - `POST /v1/relay/send` — body is one envelope JSON: `v` must be 1, `id` is 32 lowercase hex characters, `type` is `request`, `response` or `event`, `from` is a 26-character node ID, and `to` is a node ID or `*`. When the `X-Agentnet-Node` header is set, `from` must match it. A duplicate envelope id is not queued again; the response is `{queued, duplicate}`. A body over `max_envelope_bytes` gets 413 `too_large`; a full recipient queue gets 429 `quota_exceeded`.
 - `GET /v1/relay/poll?node=&wait=` — the node must have joined; waits up to `wait` seconds (default and cap `poll_wait_max_s`, 25) for spooled envelopes and returns `{messages}`. Envelopes stay on disk until acked, so unacked ones are returned again on the next poll.
 - `POST /v1/relay/ack` — body `{node, ids}`; deletes the listed envelope files and returns `{acked}`.
+- `PUT /v1/relay/blob/{tid}` — resumable blob upload: `Content-Length` is required and `X-Offset` must equal the current `.part` size, else 409 with `X-Offset`; a blob over `max_blob_bytes` gets 413 `too_large`, and one that would exceed `max_blob_storage_bytes` gets 429 `quota_exceeded`. On completion `.part` is renamed to the final blob and the response is `{ok, size}`.
+- `GET /v1/relay/blob/{tid}` — streams the blob from the request's `X-Offset` (default 0) with the remaining `Content-Length`; a missing blob returns 404 `not_found`.
+- `DELETE /v1/relay/blob/{tid}` — deletes the blob and its `.part`, freeing storage quota, and returns `{deleted}`.
 
-Every endpoint except `info` requires the bearer token; a missing or wrong token gets 401 `unauthorized`, malformed input gets 400 `bad_request`. Spooled envelopes are files under `<data_dir>/spool/<recipient-id>/<envelope-id>.json`, written through a temp file and rename; each expires after `message_ttl_hours` (168 by default), expired entries are removed at startup, every minute, and when a queue is read or written, and each recipient queue is capped at `max_envelopes_per_node` (500 by default). The node registry is `<data_dir>/nodes.json`.
+Every endpoint except `info` requires the bearer token; a missing or wrong token gets 401 `unauthorized`, malformed input gets 400 `bad_request`. Spooled envelopes are files under `<data_dir>/spool/<recipient-id>/<envelope-id>.json`, written through a temp file and rename; each expires after `message_ttl_hours` (168 by default), expired entries are removed at startup, every minute, and when a queue is read or written, and each recipient queue is capped at `max_envelopes_per_node` (500 by default). The node registry is `<data_dir>/nodes.json`. Blobs are files under `<data_dir>/blobs/<tid>` with in-progress uploads at `<tid>.part`; files older than `blob_ttl_hours` (168 by default) are removed by mtime at startup and every minute.
 
-Nodes connect to this API when the optional `network` block is configured (see Network mode below). The relay spools envelopes only and has no dataset streaming endpoint.
+Nodes connect to this API when the optional `network` block is configured (see Network mode below).
 
 Deploy to a VPS without a domain: `.github/workflows/deploy-relay.yml` is manual (`workflow_dispatch`) with input `listen` (default `0.0.0.0:8443`). It builds a stripped linux/amd64 binary, copies it with scp to `VPS_APP_DIR` (default `/opt/agentnet-relay`), creates `relay.json` there from the input and `VPS_RELAY_TOKEN` only if the file does not exist, installs the systemd unit `agentnet-relay.service` (`agentnet relay -c <VPS_APP_DIR>/relay.json`, restart on failure), enables and restarts it, and prints `relay_id`. Required repository secrets are `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` and `VPS_RELAY_TOKEN`; `VPS_PORT` (default 22) is optional, and `VPS_APP_DIR` is an optional repository variable. The identity stays self-signed and is pinned by `relay_id`; open the relay port in the VPS firewall.
 
@@ -204,7 +209,13 @@ A background loop long-polls `GET /v1/relay/poll?node=<id>&wait=<poll_wait_s>` (
 
 The daemon resolves a target through LAN `peers` first (by name or ID), then by relay node ID or name from the latest node list; relay nodes appear as peers with an empty address. `peers_list` and `sessions_list` merge LAN peers and relay nodes, and `peers_list` sets `online` from the `sys.info` probe, so an offline relay node reports `online: false` after the 2 s timeout. Outbound `msg_send` events and synchronous requests (`sys.info`, `sessions.list`, `sessions.create`, `sessions.set_open`) to a relay node go through the relay: a request gets a 32-hex envelope id, is posted with `/v1/relay/send`, and waits for the response envelope with the matching `reply_to` up to the request timeout (30 s default, 60 s max). A request to an offline node therefore ends in `timeout`. LAN peers keep using mTLS directly.
 
-The relay API accepts `to: "*"` for broadcast, but `msg_send` addresses one node. Dataset transfer over the relay is not implemented: `dataset_send` to a relay node returns `bad_request` with `dataset transfer over relay is not implemented yet`, and the relay has no dataset streaming endpoint; LAN dataset transfer is unchanged.
+The relay API accepts `to: "*"` for broadcast, but `msg_send` addresses one node.
+
+Dataset transfer to a relay node uses the relay blob API. The sender packs a directory into the same deterministic tar, hashes the file or tar, and computes the same `tid`; it uploads the bytes with `PUT /v1/relay/blob/{tid}`, resuming from the relay's `X-Offset` after a 409 offset conflict, with progress in `transfer_status`. When the upload is complete it sends an `xfer.blob` event (envelope id = `tid`, body = the offer `{tid, name, kind, size, sha256, mailbox, thread, note}`) through the relay, and the outgoing transfer becomes `done` once that event is queued. Non-fatal upload or send errors are retried up to five times after 2, 4, 8, 16 and 32 s; `bad_request`, `too_large`, `not_found` and the other fatal codes stop the transfer.
+
+The receiver handles `xfer.blob` by validating the offer and starting a background download from `GET /v1/relay/blob/{tid}` at the current offset of its partial file, retrying up to five times after 2, 4, 8, 16 and 32 s. It verifies the SHA-256 over the whole file, then finalizes exactly like a LAN transfer: a file is moved, a tar is safely extracted under `<incoming_dir>/<peer-name>/`, `.meta/<tid>.json` is written, and an inbox message of kind `dataset` is delivered. The receiver deletes the relay blob after success or a terminal failure (checksum mismatch, unsafe tar, `not_found`). A duplicate `xfer.blob` for a received or active `tid` is ignored.
+
+The sender's `done` means the blob is on the relay and the offer is queued, not that the receiver stored the file; a receiver-side failure shows as `failed` in the receiver's `transfer_status`, and the dataset must be sent again. A node that is offline receives the spooled `xfer.blob` event on reconnect and downloads then; both the event and the blob expire after 168 h by default (`message_ttl_hours`, `blob_ttl_hours`), so a node offline longer than that misses the dataset.
 
 ## Configuration and layout
 
@@ -244,6 +255,9 @@ Relay config fields (`relay.example.json`):
 - `max_envelopes_per_node` — per-recipient queue cap; default `500`, overflow returns 429.
 - `max_envelope_bytes` — envelope size cap; default `1048576` (1 MiB), overflow returns 413.
 - `poll_wait_max_s` — cap for `GET /v1/relay/poll` wait; default `25`.
+- `max_blob_bytes` — per-blob size cap; default `21474836480` (20 GiB), overflow returns 413.
+- `max_blob_storage_bytes` — total blob storage cap; default `42949672960` (40 GiB), overflow returns 429.
+- `blob_ttl_hours` — blob lifetime in hours; default `168`; expired blobs are removed by mtime.
 
 OpenCode V2 MCP registration with `mcp.servers` (use the path to the built binary and config):
 
@@ -263,7 +277,7 @@ OpenCode V2 MCP registration with `mcp.servers` (use the path to the built binar
 
 Protocol: peer endpoints are `POST /v1/msg` (one JSON envelope, max 1 MiB; a request gets a response envelope, an event gets 202 after durable storage) and `PUT /v1/xfer/{tid}` (raw dataset bytes with `X-Offset` and `Content-Length`, TLS peer required). Envelope fields: `v`, `id`, `type` (`request`, `response`, `event`), `from`, `to`, `method`, `reply_to`, `ts`, `timeout_ms`, `body`, `error`. Methods: `sys.ping`, `sys.info`, `agent.msg`, `xfer.offer`, `sessions.list`, `sessions.create`, `sessions.set_open`. Error codes map to HTTP status: `bad_request` 400, `unauthorized` 403, `unknown_method` 404, `conflict` 409, `too_large` 413, `checksum_mismatch` 422, `quota_exceeded` 429, `busy` 503, `timeout` 504, `internal` 500, `handler_error` 200.
 
-Limits: envelope 1 MiB; `agent.msg` text + data 256 KiB; peer handler concurrency 32 (`busy` beyond); request timeout 30 s default and 60 s max; `inbox_wait` 60 s default, capped by `wait_max_s`, up to 100 messages; inbox lease 10 min; transfer idle read deadline 60 s; default `max_dataset_bytes` 20 GiB; 2 concurrent transfers per direction; partial files kept 24 h; 500 transfer status entries; wake queue 64. Relay limits: `max_envelope_bytes` 1 MiB default, `max_envelopes_per_node` 500 default, `message_ttl_hours` 168 default, `poll_wait_max_s` 25 default, node online window 45 s.
+Limits: envelope 1 MiB; `agent.msg` text + data 256 KiB; peer handler concurrency 32 (`busy` beyond); request timeout 30 s default and 60 s max; `inbox_wait` 60 s default, capped by `wait_max_s`, up to 100 messages; inbox lease 10 min; transfer idle read deadline 60 s; default `max_dataset_bytes` 20 GiB; 2 concurrent transfers per direction; partial files kept 24 h; 500 transfer status entries; wake queue 64. Relay limits: `max_envelope_bytes` 1 MiB default, `max_envelopes_per_node` 500 default, `message_ttl_hours` 168 default, `poll_wait_max_s` 25 default, node online window 45 s; `max_blob_bytes` 20 GiB default, `max_blob_storage_bytes` 40 GiB default, `blob_ttl_hours` 168 default.
 
 Data layout:
 
@@ -280,6 +294,8 @@ Data layout:
 <sessions_file>             sessions.json registry
 <relay data_dir>/
   spool/<recipient-id>/<envelope-id>.json spooled envelopes until ack or TTL
+  blobs/<tid>               finished dataset blob until delete or TTL
+  blobs/<tid>.part          in-progress blob upload for resume
   nodes.json                joined node registry
   identity/node.key, node.crt relay TLS identity (identity_dir default)
 ```
@@ -288,7 +304,7 @@ Data layout:
 
 ## Known issues
 
-- When a dataset transfer fails the SHA-256 check, the receiver deletes the partial file and the sender stops with `checksum_mismatch` without retrying. Workaround: call `dataset_send` again; the next attempt starts from offset 0. <!-- internal/xfer/xfer.go: ServePut, runOutgoing -->
+- When a LAN dataset transfer fails the SHA-256 check, the receiver deletes the partial file and the sender stops with `checksum_mismatch` without retrying. Workaround: call `dataset_send` again; the next attempt starts from offset 0. <!-- internal/xfer/xfer.go: ServePut, runOutgoing -->
 - When `opencode_cmd` is a `.cmd` or `.bat` path and the sibling `node_modules\@opencode\cli\bin\opencode.exe` does not exist next to it, session tools fail with a sibling-not-found error. Workaround: point `opencode_cmd` at `opencode.exe`. <!-- internal/sessions/opencode.go: resolveExecutable -->
 - When more than 64 wakes queue up while the worker is busy, new wakes are dropped with a log warning. The messages stay in the inbox, but no session is prompted for them until an agent calls `inbox_wait`. Workaround: keep an `inbox_wait` loop running in the workspace. <!-- internal/sessions/manager.go: Manager.Notify -->
 - When the wake call to `opencode api` fails or times out (20 s per prompt, 25 s to create a session), the daemon logs a warning and the message stays in the inbox without another attempt. Workaround: call `inbox_wait` in a loop, or fix `opencode_cmd` and send the message again. <!-- internal/sessions/manager.go: Manager.handleWake, promptEntry, Create -->
