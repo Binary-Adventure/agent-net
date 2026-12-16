@@ -112,6 +112,8 @@ agentnet.exe run -c "<config path from join>"
 
 The invite is the relay's `network_token` in one code, so send it only to people you trust with the network. `join` works with an existing config and only replaces its `network` block. For a relay deployed by the workflow, print the invite on the VPS with `/opt/agentnet-relay/agentnet relay -c /opt/agentnet-relay/relay.json -invite -url https://<VPS_IP>:8443` (or set `public_url` in `relay.json`) and open the relay port.
 
+Reaching the relay from outside the local network without a VPS: use a layer-3 VPN such as Radmin VPN, with both machines connected to the same VPN network. On the host run `agentnet relay -c relay.json`; on the friend's machine connect to the same Radmin VPN network and check `ping <host-radmin-ip>`. Print the invite for that address with `agentnet relay -c relay.json -invite -url https://<host-radmin-ip>:8443` (use the port from `listen`, 8443 in the example); if Windows Firewall is enabled, allow inbound TCP 8443. `relay_id` and `network_token` stay the same; only the invite URL changes. Alternatives are a VPS with the `deploy-relay` workflow (public IP, no domain needed) or router port forwarding of TCP 8443 to the host PC (needs router access and a public non-CGNAT IP; DDNS if the IP is dynamic). Do not place an HTTPS-terminating tunnel or reverse proxy (for example a Cloudflare quick tunnel) in front of the relay unless certificate handling changes: nodes pin the relay's self-signed certificate by `relay_id`, so the relay's own TLS endpoint must be reached directly; Radmin VPN, a VPS and port forwarding carry TCP unchanged. Radmin VPN is an option and is not live-tested end to end here.
+
 Or connect a node to the relay manually with the config block:
 
 ```bat
