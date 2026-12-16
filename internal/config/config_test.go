@@ -27,8 +27,8 @@ func TestValidate(t *testing.T) {
 	// LAN listen and peer with a valid ID are syntactically valid; TLS is
 	// enforced in node.New.
 	lan := base()
-	lan.Listen = "192.168.0.114:7420"
-	lan.Peers[0] = Peer{Name: "b", ID: testPeerID, Addr: "192.168.0.185:7420"}
+	lan.Listen = "192.168.1.10:7420"
+	lan.Peers[0] = Peer{Name: "b", ID: testPeerID, Addr: "192.168.1.11:7420"}
 	if err := lan.Validate(); err != nil {
 		t.Fatalf("LAN config rejected by Validate: %v", err)
 	}
@@ -37,7 +37,7 @@ func TestValidate(t *testing.T) {
 		name string
 		edit func(*Config)
 	}{
-		{"non-loopback local api", func(c *Config) { c.LocalAPI = "192.168.0.114:7422" }},
+		{"non-loopback local api", func(c *Config) { c.LocalAPI = "192.168.1.10:7422" }},
 		{"zero local api host", func(c *Config) { c.LocalAPI = "0.0.0.0:7422" }},
 		{"invalid listen", func(c *Config) { c.Listen = "127.0.0.1" }},
 		{"invalid peer addr", func(c *Config) { c.Peers[0].Addr = "127.0.0.1" }},

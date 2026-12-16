@@ -27,7 +27,7 @@ Not built:
 - LAN only: no discovery (peers are static config entries; use DHCP reservations on the router) and no WAN or NAT traversal.
 - No broker, queue service or sync/mirror: one daemon per machine, and each `dataset_send` sends one file or directory.
 - Not a Go library: all packages live under `internal/`; the binary and MCP server are the interface.
-- Wake is live-tested on one workspace; the second workspace's wake path is configured but not yet exercised end to end.
+- Wake through `opencode api` is live-tested in both workspaces, including auto-created free-model sessions and explicit session targeting.
 
 ## Quick start
 

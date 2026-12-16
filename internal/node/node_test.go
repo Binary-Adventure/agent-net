@@ -216,7 +216,7 @@ func TestSpoofedFromUnauthorized(t *testing.T) {
 func TestNonLoopbackNeedsIdentity(t *testing.T) {
 	cfg := &config.Config{
 		Name:     "a",
-		Listen:   "192.168.0.114:7420",
+		Listen:   "192.168.1.10:7420",
 		LocalAPI: "127.0.0.1:7422",
 		DataDir:  t.TempDir(),
 		Peers:    []config.Peer{{Name: "b", Addr: "127.0.0.1:7420"}},
