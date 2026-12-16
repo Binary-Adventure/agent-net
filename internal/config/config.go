@@ -1,0 +1,155 @@
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Binary-Adventure/agent-net/internal/identity"
+)
+
+type Peer struct {
+	Name string `json:"name"`
+	ID   string `json:"id,omitempty"`
+	Addr string `json:"addr"`
+}
+
+type Config struct {
+	Name            string   `json:"name"`
+	Listen          string   `json:"listen"`
+	LocalAPI        string   `json:"local_api"`
+	DataDir         string   `json:"data_dir"`
+	IncomingDir     string   `json:"incoming_dir,omitempty"`
+	ShareRoots      []string `json:"share_roots,omitempty"`
+	MaxDatasetBytes int64    `json:"max_dataset_bytes,omitempty"`
+	OpencodeCmd     string   `json:"opencode_cmd,omitempty"`
+	WorkspaceDir    string   `json:"workspace_dir,omitempty"`
+	SessionsFile    string   `json:"sessions_file,omitempty"`
+	WaitMaxS        int      `json:"wait_max_s,omitempty"`
+	Peers           []Peer   `json:"peers"`
+}
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config: %w", err)
+	}
+	var c Config
+	if err := json.Unmarshal(data, &c); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	if c.LocalAPI == "" {
+		c.LocalAPI = "127.0.0.1:7422"
+	}
+	if c.WaitMaxS == 0 {
+		c.WaitMaxS = 120
+	}
+	ApplyDefaults(&c)
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+func ApplyDefaults(c *Config) {
+	if c.LocalAPI == "" {
+		c.LocalAPI = "127.0.0.1:7422"
+	}
+	if c.WaitMaxS == 0 {
+		c.WaitMaxS = 120
+	}
+	if c.IncomingDir == "" && c.DataDir != "" {
+		c.IncomingDir = filepath.Join(c.DataDir, "incoming")
+	}
+	if c.MaxDatasetBytes <= 0 {
+		c.MaxDatasetBytes = int64(20) << 30
+	}
+	if c.SessionsFile == "" && c.DataDir != "" {
+		c.SessionsFile = filepath.Join(filepath.Dir(c.DataDir), "sessions.json")
+	}
+}
+
+func Save(path string, c *Config) error {
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (c *Config) Validate() error {
+	if c.Name == "" || strings.ContainsAny(c.Name, " \t\r\n") {
+		return fmt.Errorf("config: invalid name %q", c.Name)
+	}
+	if c.DataDir == "" {
+		return fmt.Errorf("config: data_dir is required")
+	}
+	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
+		return fmt.Errorf("config: invalid listen %q: %w", c.Listen, err)
+	}
+	if err := requireLoopback("local_api", c.LocalAPI); err != nil {
+		return err
+	}
+	if c.WaitMaxS < 0 {
+		return fmt.Errorf("config: wait_max_s must not be negative")
+	}
+	if c.MaxDatasetBytes < 0 {
+		return fmt.Errorf("config: max_dataset_bytes must not be negative")
+	}
+	for _, r := range c.ShareRoots {
+		if r == "" {
+			return fmt.Errorf("config: share_roots must not contain an empty path")
+		}
+	}
+	seen := map[string]bool{}
+	for _, p := range c.Peers {
+		if p.Name == "" || strings.ContainsAny(p.Name, " \t\r\n") {
+			return fmt.Errorf("config: invalid peer name %q", p.Name)
+		}
+		if seen[p.Name] {
+			return fmt.Errorf("config: duplicate peer name %q", p.Name)
+		}
+		seen[p.Name] = true
+		if _, _, err := net.SplitHostPort(p.Addr); err != nil {
+			return fmt.Errorf("config: invalid peer addr %q: %w", p.Addr, err)
+		}
+		if p.ID != "" && !identity.ValidID(p.ID) {
+			return fmt.Errorf("config: invalid peer id %q for %q", p.ID, p.Name)
+		}
+	}
+	return nil
+}
+
+func requireLoopback(field, addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("config: invalid %s %q: %w", field, addr, err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("config: %s must be a loopback address, got %q", field, addr)
+	}
+	return nil
+}
+
+// Resolve finds a peer by label or ID.
+func (c *Config) Resolve(to string) (Peer, bool) {
+	for _, p := range c.Peers {
+		if p.Name == to || (p.ID != "" && p.ID == to) {
+			return p, true
+		}
+	}
+	return Peer{}, false
+}
+
+func TokenPath(dataDir string) string {
+	return filepath.Join(dataDir, "local.token")
+}

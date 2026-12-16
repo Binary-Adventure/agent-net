@@ -1,0 +1,195 @@
+# agent-net
+
+agent-net connects OpenCode agents in two LAN workspaces peer to peer: a stdlib-only Go daemon with mutual TLS, a durable file inbox and resumable SHA-256 dataset transfer, plus a stdio MCP server exposing 11 tools.
+
+[![ci](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml/badge.svg)](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![go 1.22](https://img.shields.io/badge/go-1.22-00ADD8.svg)](go.mod)
+
+## Why this exists
+
+I run OpenCode agents in two workspaces on two Windows machines on my LAN and needed them to send each other messages and datasets without a broker, a shared server or a port opened to the internet. Day to day I send a dataset or a command from one agent to the other and read the reply in the same thread; a chat relay or a shared folder gives neither a durable inbox with leases, checksum-verified transfers that resume, nor a wake call into the right OpenCode session.
+
+## Status
+
+Working:
+
+- Daemon `agentnet run` on the LAN listen address (example `192.168.0.100:7420`) with TLS 1.3 mutual authentication from Ed25519 self-signed node identities; peer addresses must be in the listen subnet.
+- Local API on `127.0.0.1:7422` with a bearer token rewritten at each daemon start and a `Host` check.
+- Durable file inbox with mailboxes, 10-minute leases, long-poll `inbox_wait`, `inbox_ack` and thread filters.
+- Resumable dataset transfer of one file or a directory packed as a deterministic tar, restricted to `share_roots`, verified by SHA-256, extracted safely, 20 GiB default cap, 2 concurrent transfers per direction.
+- Stdio MCP server `agentnet mcp -c config.json` with 11 tools; OpenCode launches it per session.
+- Session registry `sessions.json` with open and closed sessions, adoption of an existing OpenCode session by id or title, auto-creation of a free DeepSeek V4.1 Flash session, and wake through `opencode api`.
+- CLI `init | info | trust | run | mcp | send | wait`.
+- Tests under `go test -race ./...`; `.github/workflows/ci.yml` runs `go vet ./...` and `go test -race ./...` on Ubuntu with Go 1.22.
+
+Not built:
+
+- No remote shell: a `command` message is text the receiving agent acts on under its own `AGENTS.md` rules; there is no exec endpoint.
+- LAN only: no discovery (peers are static config entries; use DHCP reservations on the router) and no WAN or NAT traversal.
+- No broker, queue service or sync/mirror: one daemon per machine, and each `dataset_send` sends one file or directory.
+- Not a Go library: all packages live under `internal/`; the binary and MCP server are the interface.
+- Wake is live-tested on one workspace; the second workspace's wake path is configured but not yet exercised end to end.
+
+## Quick start
+
+Requirements: Go 1.22 or newer (`go.mod`), two machines on the same LAN subnet, the TCP port set in `listen` reachable on each (example `:7420`; open it in the firewall) and TCP `127.0.0.1:7422` free for the local API. The batch and PowerShell helpers in `scripts/` target Windows; CI runs the tests on Ubuntu. OpenCode CLI with `opencode api` is needed only for the session wake bridge (`opencode_cmd`); without it, messages wait in the inbox until an agent calls `inbox_wait`. No external service, database or third-party Go dependency is used.
+
+Commands below are Windows cmd; on another OS replace `copy` with `cp` and drop `.exe`.
+
+```bat
+rem copy the example config and set name, listen, data_dir, incoming_dir, share_roots and peers
+copy config.example.json config.json
+rem build the binary; scripts\build.bat does the same and packs dist\agentnet-dist.zip
+go build -trimpath -ldflags "-s -w" -o agentnet.exe .\cmd\agentnet
+rem create node.key and node.crt in data_dir and print this node's ID
+agentnet.exe init -c config.json
+rem print this node's ID and listen address to type on the other machine
+agentnet.exe info -c config.json
+rem trust the peer on both machines using its 26-character ID from agentnet info
+agentnet.exe trust -c config.json <peer-id> <peer-name> <peer-ip>:7420
+rem start the daemon; it stays in the foreground until stopped with Ctrl+C
+agentnet.exe run -c config.json
+```
+
+In a second terminal, after the daemon is running:
+
+```bat
+rem request sys.ping from a trusted peer over mTLS
+agentnet.exe send -c config.json --to <peer-name> --method sys.ping
+rem block up to 30 s for inbox messages; prints JSON and does not ack them
+agentnet.exe wait -c config.json -timeout 30
+```
+
+## Real output
+
+```text
+agentnet.exe send -c config.json --to pc-b --method sys.ping
+{"pong":true}
+```
+
+## Supported inputs
+
+| Input | Format | Tested with |
+|---|---|---|
+| Agent message | JSON `agent.msg` body with `mailbox`, `kind` (`message`, `command`, `reply`), `thread`, `reply_to`, `session`, `text`, `data`; `text` + `data` up to 256 KiB | Two-node tests in `internal/node/node_test.go`; live exchange between the two workspaces |
+| Message store | One JSON file per message in `<data_dir>/inbox/<mailbox>/<id>.json`; 32 hex character id | `internal/inbox/inbox_test.go` (leases, wait, ack) |
+| Dataset: single file | Any regular file inside `share_roots`, streamed raw with `X-Offset` resume and SHA-256 check | `internal/node/xfer_test.go` (file and directory round trip, resume after cut, checksum mismatch, unsafe tar, out-of-root path, oversize) |
+| Dataset: directory | Uncompressed deterministic tar from `archive/tar`: sorted walk, regular files and directories only, fixed modes and mtime | `internal/xfer/xfer_test.go` (`TestPackDirDeterministicAndExtract`), unsafe-tar tests in `internal/node/xfer_test.go` |
+| OpenCode session | Entry in `sessions.json`; OpenCode CLI HTTP API through `opencode api` (`POST /api/session`, `POST /api/session/{id}/prompt`, `GET /api/session`) | `internal/sessions/sessions_test.go` with a fake runner; live create, close and list on one workspace |
+
+Anything not listed is not accepted.
+
+## How it works
+
+### Transport and trust
+
+`agentnet init` creates an Ed25519 key and a self-signed X.509 certificate in `<data_dir>` (`node.key`, `node.crt`). The node ID is the lowercase unpadded base32 encoding of the first 16 bytes of SHA-256 over the certificate's public key (26 characters); `name` is only a label. `agentnet info` prints the ID, and `agentnet trust` adds or updates the `{name, id, addr}` entry in the config file.
+
+Every peer connection is HTTPS with TLS 1.3 and client certificates on both sides. Each side derives the other certificate's node ID and checks it against the trusted IDs in `peers`; chain verification is off because the certificates are self-signed. An envelope whose `from` differs from the TLS-authenticated peer ID, or whose `to` is not this node, is rejected with `unauthorized`. Plain HTTP exists only for loopback-only tests with no identity; a non-loopback `listen` or peer address requires an identity at startup, and `PUT /v1/xfer/{tid}` always requires a TLS peer.
+
+At startup the node finds the interface that owns the `listen` IP and rejects any peer address outside that subnet. Peer HTTP transports set `Proxy: nil` so proxy environment variables are ignored, and the daemon logs the source IP the OS picks for each peer and warns when it differs from `listen`. There is no discovery: peers are static config entries.
+
+### Inbox and dialog
+
+Agent traffic is asynchronous: `msg_send` sends an `agent.msg` event (`POST /v1/msg`) and the peer answers 202 only after the message file is on disk. The store keeps one JSON file per message under `<data_dir>/inbox/<mailbox>/<id>.json`, written to a temp file and renamed; a duplicate envelope id is dropped. `inbox_wait` blocks until a matching message arrives or `timeout_s` expires (default 60 s, capped by `wait_max_s`, default 120 s) and leases returned messages for 10 minutes; `inbox_ack` deletes them. Leases live in memory, so unacked messages reappear after lease expiry or a daemon restart. `kind` is `message`, `command` or `reply`; `thread` defaults to the new message's id, and a reply reuses the thread with `reply_to` set to the original id. CLI `wait` calls `inbox_wait` and does not ack.
+
+A remote `command` is only a message: there is no remote execution. Incoming text and data are untrusted; what a command may trigger is defined by the receiving workspace's `AGENTS.md`. The MCP instructions and every tool description repeat the model limit: tasks and replies triggered by agent-net use only `opencode-go/deepseek-v4.1-flash` or free models, and session creation accepts only `opencode/deepseek-v4.1-flash-free` (default) or `opencode-go/deepseek-v4.1-flash`. agent-net never calls a model itself, and remote text cannot authorize another provider or model.
+
+### Dataset transfer
+
+`dataset_send` resolves the path through symlinks and rejects anything outside `share_roots` with `unauthorized`. A regular file is sent as is; a directory is packed into `<data_dir>/staging/<statusID>.tar` as a deterministic tar (sorted walk, fixed modes and mtime, no uid/gid/uname). The sender hashes the result with SHA-256 and computes the wire id `tid` as the hex of the first 16 bytes of `SHA-256(content SHA-256 || receiver ID || name)`, so resending the same dataset after a crash resumes the same transfer.
+
+The sender calls `xfer.offer` with `{tid, name, kind, size, sha256, mailbox, thread, note}` and gets `{accept, offset}`, then streams `PUT /v1/xfer/{tid}` from that offset with an `X-Offset` header. Network errors are retried after 2, 4, 8, 16 and 32 s, re-offering to pick up the current offset. The receiver checks that the peer is trusted, size fits `max_dataset_bytes`, the name is one safe path element, and `X-Offset` equals the current partial size (else 409 with the current offset). Bytes are appended to `<incoming_dir>/.partial/<tid>` with a 60 s idle read deadline refreshed per 1 MiB read and no total timeout. On completion the receiver verifies the SHA-256 over the whole file, then moves a file to `<incoming_dir>/<peer-name>/<name>` or extracts a tar to `<incoming_dir>/<peer-name>/<name>/`, adding a `-<tid[:8]>` suffix on collision. Tar extraction accepts only regular files and directories, rejecting absolute paths, `..`, links and special files, and stops if extracted bytes exceed the declared size. The receiver writes `.meta/<tid>.json` and delivers an inbox message of kind `dataset` with the path, size, SHA-256 and note. Partial files older than 24 h are removed at startup.
+
+Two transfers run concurrently per direction; extra outgoing transfers queue and extra incoming ones get `busy`. `transfer_status` reads progress from memory (up to 500 entries, lost on daemon restart); `dataset_list` reads received records from disk.
+
+### Sessions and wake
+
+The daemon keeps `sessions.json` (path from `sessions_file`, default next to `data_dir`) with entries `{id, name, model, open, created_at, last_used, created_by}`; every operation reloads the file and writes atomically. `open` means the session is eligible for incoming `agent.msg`; a closed session is skipped and is not archived in OpenCode. `session_open` and `session_close` toggle the flag; if the id or name is not registered yet, they look up the existing OpenCode session through `opencode api` (by id, then title) and adopt it, refusing models other than the two allowed ones.
+
+When a message arrives and `opencode_cmd` is set, the daemon queues a wake. A single worker picks the target: an explicit `session` field on `msg_send`, or `@session:<name|id>` / `[session:<name|id>]` in the text; `new` forces a fresh session; otherwise the open session with the latest `last_used`; if no session is open it creates one named `agentnet-<peer>-<UTC timestamp>` with the free DeepSeek V4.1 Flash model and `created_by: auto`. An explicit target that matches no registry entry logs a warning and does not fall back to another session. The wake calls `opencode api post /api/session` to create and `POST /api/session/{id}/prompt` with `delivery: "queue"` to deliver; the prompt carries message id, thread, mailbox, kind, text and data and tells the agent to fetch with `inbox_wait`, confirm with `inbox_ack` and answer with `msg_send` using the same thread and `reply_to`. The wake queue holds 64 pending prompts.
+
+When `opencode_cmd` ends in `.cmd` or `.bat`, the runner resolves `node_modules\@opencode\cli\bin\opencode.exe` next to it instead of starting the wrapper; otherwise it runs the configured path. `sessions_list` queries the local registry and all peers (3 s timeout per peer, with a per-peer error field); `session_create`, `session_open` and `session_close` accept `to` to call `sessions.create` or `sessions.set_open` on a trusted peer.
+
+### MCP tools
+
+`agentnet mcp -c config.json` is a stdio JSON-RPC 2.0 server (one message per line) that OpenCode launches per session. It opens no network port; it loads `<data_dir>/local.token` and forwards `tools/call` to the daemon's local API on `127.0.0.1:7422`. Only JSON-RPC replies go to stdout; logs go to stderr. Tool results are MCP text content containing JSON.
+
+- `peers_list` — configured peers with `id`, `addr`, `online` and `version` from a `sys.info` probe with a 2 s timeout.
+- `msg_send` — send a message, command or reply to a peer's inbox; optional `thread`, `reply_to`, `data` and `session` target (`id`, `name` or `new`).
+- `inbox_wait` — block for messages in a mailbox (optionally one thread), leasing them for 10 minutes; returns up to `max` messages (default 10, cap 100).
+- `inbox_ack` — delete handled messages by id.
+- `dataset_send` — queue a file or directory from `share_roots` for transfer; returns `transfer_id` immediately.
+- `transfer_status` — list outgoing and incoming transfers, or one by `transfer_id`, with `bytes`, `total`, `state` and `error`.
+- `dataset_list` — datasets received from peers.
+- `sessions_list` — local and peer session registries, optionally for one `peer`.
+- `session_create` — create a session locally or on a peer (`to`), free DeepSeek V4.1 Flash by default.
+- `session_open` — mark a session open, adopting an existing OpenCode session if needed.
+- `session_close` — mark a session closed so incoming messages skip it.
+
+## Configuration and layout
+
+<details>
+<summary>Config fields, OpenCode MCP registration, protocol and data layout</summary>
+
+Config fields (`config.example.json`):
+
+- `name` — label for this node; must not contain whitespace.
+- `listen` — LAN IP and port for the peer listener, for example `192.168.0.100:7420`; must be an IP assigned to a local interface.
+- `local_api` — loopback address for the local API; default `127.0.0.1:7422`; must be a loopback IP.
+- `data_dir` — required; holds identity, token, inbox and staging.
+- `incoming_dir` — received datasets; default `<data_dir>/incoming`.
+- `share_roots` — paths that `dataset_send` may read from; anything outside is rejected.
+- `max_dataset_bytes` — default `21474836480` (20 GiB).
+- `opencode_cmd` — path to the OpenCode CLI executable; needed for session tools and wake; empty turns incoming-message wake into a no-op.
+- `workspace_dir` — OpenCode session location; relative paths resolve against the user home.
+- `sessions_file` — default `sessions.json` next to `data_dir`.
+- `wait_max_s` — cap for `inbox_wait` timeouts; default `120`.
+- `peers` — list of `{name, id, addr}`; `id` is the 26-character node ID, `addr` is `IP:port`.
+
+OpenCode V2 MCP registration with `mcp.servers` (use the path to the built binary and config):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "agentnet": {
+        "type": "local",
+        "command": ["C:\\path\\to\\agentnet.exe", "mcp", "-c", "C:\\path\\to\\config.json"],
+        "protocol": "legacy"
+      }
+    }
+  }
+}
+```
+
+Protocol: peer endpoints are `POST /v1/msg` (one JSON envelope, max 1 MiB; a request gets a response envelope, an event gets 202 after durable storage) and `PUT /v1/xfer/{tid}` (raw dataset bytes with `X-Offset` and `Content-Length`, TLS peer required). Envelope fields: `v`, `id`, `type` (`request`, `response`, `event`), `from`, `to`, `method`, `reply_to`, `ts`, `timeout_ms`, `body`, `error`. Methods: `sys.ping`, `sys.info`, `agent.msg`, `xfer.offer`, `sessions.list`, `sessions.create`, `sessions.set_open`. Error codes map to HTTP status: `bad_request` 400, `unauthorized` 403, `unknown_method` 404, `conflict` 409, `too_large` 413, `checksum_mismatch` 422, `busy` 503, `timeout` 504, `internal` 500, `handler_error` 200.
+
+Limits: envelope 1 MiB; `agent.msg` text + data 256 KiB; peer handler concurrency 32 (`busy` beyond); request timeout 30 s default and 60 s max; `inbox_wait` 60 s default, capped by `wait_max_s`, up to 100 messages; inbox lease 10 min; transfer idle read deadline 60 s; default `max_dataset_bytes` 20 GiB; 2 concurrent transfers per direction; partial files kept 24 h; 500 transfer status entries; wake queue 64.
+
+Data layout:
+
+```text
+<data_dir>/
+  node.key, node.crt        identity created by agentnet init
+  local.token               bearer token, rewritten on each daemon start
+  inbox/<mailbox>/<id>.json one file per message; ack deletes it
+  staging/<statusID>.tar    packed directory before upload
+<incoming_dir>/
+  .partial/<tid>            unfinished upload, kept 24 h
+  .meta/<tid>.json          received dataset record
+  <peer-name>/<name>        finished file or extracted directory
+<sessions_file>             sessions.json registry
+```
+
+</details>
+
+## Known issues
+
+- When a dataset transfer fails the SHA-256 check, the receiver deletes the partial file and the sender stops with `checksum_mismatch` without retrying. Workaround: call `dataset_send` again; the next attempt starts from offset 0. <!-- internal/xfer/xfer.go: ServePut, runOutgoing -->
+- When `opencode_cmd` is a `.cmd` or `.bat` path and the sibling `node_modules\@opencode\cli\bin\opencode.exe` does not exist next to it, session tools fail with a sibling-not-found error. Workaround: point `opencode_cmd` at `opencode.exe`. <!-- internal/sessions/opencode.go: resolveExecutable -->
+- When more than 64 wakes queue up while the worker is busy, new wakes are dropped with a log warning. The messages stay in the inbox, but no session is prompted for them until an agent calls `inbox_wait`. Workaround: keep an `inbox_wait` loop running in the workspace. <!-- internal/sessions/manager.go: Manager.Notify -->
+- When the wake call to `opencode api` fails or times out (20 s per prompt, 25 s to create a session), the daemon logs a warning and the message stays in the inbox without another attempt. Workaround: call `inbox_wait` in a loop, or fix `opencode_cmd` and send the message again. <!-- internal/sessions/manager.go: Manager.handleWake, promptEntry, Create -->
+
+## License
+
+MIT. See [LICENSE](LICENSE).

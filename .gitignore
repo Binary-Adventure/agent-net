@@ -1,0 +1,9 @@
+*.key
+*.token
+data/
+config*.json
+!config.example.json
+dist/
+sessions.json
+*.log
+*.exe

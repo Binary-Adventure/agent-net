@@ -1,0 +1,94 @@
+package config
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+const testPeerID = "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+func TestValidate(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Name:     "a",
+			Listen:   "127.0.0.1:0",
+			LocalAPI: "127.0.0.1:0",
+			DataDir:  t.TempDir(),
+			WaitMaxS: 120,
+			Peers:    []Peer{{Name: "b", Addr: "127.0.0.1:7420"}},
+		}
+	}
+	if err := base().Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+
+	// LAN listen and peer with a valid ID are syntactically valid; TLS is
+	// enforced in node.New.
+	lan := base()
+	lan.Listen = "192.168.0.114:7420"
+	lan.Peers[0] = Peer{Name: "b", ID: testPeerID, Addr: "192.168.0.185:7420"}
+	if err := lan.Validate(); err != nil {
+		t.Fatalf("LAN config rejected by Validate: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"non-loopback local api", func(c *Config) { c.LocalAPI = "192.168.0.114:7422" }},
+		{"zero local api host", func(c *Config) { c.LocalAPI = "0.0.0.0:7422" }},
+		{"invalid listen", func(c *Config) { c.Listen = "127.0.0.1" }},
+		{"invalid peer addr", func(c *Config) { c.Peers[0].Addr = "127.0.0.1" }},
+		{"invalid peer id", func(c *Config) { c.Peers[0].ID = "peerid" }},
+		{"uppercase peer id", func(c *Config) { c.Peers[0].ID = "AAAAAAAAAAAAAAAAAAAAAAAAAA" }},
+		{"empty name", func(c *Config) { c.Name = "" }},
+		{"name with space", func(c *Config) { c.Name = "a b" }},
+		{"missing data dir", func(c *Config) { c.DataDir = "" }},
+		{"duplicate peer", func(c *Config) { c.Peers = append(c.Peers, c.Peers[0]) }},
+		{"negative wait max", func(c *Config) { c.WaitMaxS = -1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base()
+			tc.edit(c)
+			if err := c.Validate(); err == nil {
+				t.Fatalf("Validate() = nil, want error")
+			}
+		})
+	}
+}
+
+func TestLoadDefaultsAndResolve(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	dataDir := filepath.Join(dir, "data")
+	quoted, err := json.Marshal(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := `{"name":"a","listen":"127.0.0.1:0","data_dir":` + string(quoted) + `,"peers":[{"name":"b","id":"` + testPeerID + `","addr":"127.0.0.1:7420"}]}`
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if c.LocalAPI != "127.0.0.1:7422" {
+		t.Errorf("LocalAPI default = %q", c.LocalAPI)
+	}
+	if c.WaitMaxS != 120 {
+		t.Errorf("WaitMaxS default = %d", c.WaitMaxS)
+	}
+	if p, ok := c.Resolve("b"); !ok || p.Name != "b" {
+		t.Errorf("Resolve(name) = %v, %v", p, ok)
+	}
+	if p, ok := c.Resolve(testPeerID); !ok || p.Name != "b" {
+		t.Errorf("Resolve(id) = %v, %v", p, ok)
+	}
+	if _, ok := c.Resolve("nope"); ok {
+		t.Errorf("Resolve(nope) succeeded")
+	}
+}

@@ -1,0 +1,570 @@
+package node_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Binary-Adventure/agent-net/internal/config"
+	"github.com/Binary-Adventure/agent-net/internal/envelope"
+	"github.com/Binary-Adventure/agent-net/internal/identity"
+	"github.com/Binary-Adventure/agent-net/internal/inbox"
+	"github.com/Binary-Adventure/agent-net/internal/localapi"
+	"github.com/Binary-Adventure/agent-net/internal/node"
+	"github.com/Binary-Adventure/agent-net/internal/testutil"
+	"github.com/Binary-Adventure/agent-net/internal/tools"
+)
+
+func startPair(t *testing.T) (a, b *node.Node, cfgB *config.Config) {
+	t.Helper()
+	addrs := testutil.FreeAddrs(t, 4)
+	cfgA := &config.Config{
+		Name:     "a",
+		Listen:   addrs[0],
+		LocalAPI: addrs[1],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+		Peers:    []config.Peer{{Name: "b", Addr: addrs[2]}},
+	}
+	cfgB = &config.Config{
+		Name:     "b",
+		Listen:   addrs[2],
+		LocalAPI: addrs[3],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+		Peers:    []config.Peer{{Name: "a", Addr: addrs[0]}},
+	}
+	return testutil.StartNode(t, cfgA), testutil.StartNode(t, cfgB), cfgB
+}
+
+func startTLSPair(t *testing.T) (a, b *node.Node, cfgA, cfgB *config.Config, idA, idB *identity.Identity) {
+	t.Helper()
+	addrs := testutil.FreeAddrs(t, 4)
+	cfgA = &config.Config{
+		Name:     "a",
+		Listen:   addrs[0],
+		LocalAPI: addrs[1],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+	}
+	cfgB = &config.Config{
+		Name:     "b",
+		Listen:   addrs[2],
+		LocalAPI: addrs[3],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+	}
+	idA = testutil.InitIdentity(t, cfgA)
+	idB = testutil.InitIdentity(t, cfgB)
+	cfgA.Peers = []config.Peer{{Name: "b", ID: idB.ID, Addr: addrs[2]}}
+	cfgB.Peers = []config.Peer{{Name: "a", ID: idA.ID, Addr: addrs[0]}}
+	return testutil.StartNode(t, cfgA), testutil.StartNode(t, cfgB), cfgA, cfgB, idA, idB
+}
+
+func TestTLSComms(t *testing.T) {
+	a, b, _, _, idA, idB := startTLSPair(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	raw, err := a.Request(ctx, "b", "sys.ping", nil)
+	if err != nil {
+		t.Fatalf("a->b ping over TLS: %v", err)
+	}
+	var pong map[string]bool
+	if err := json.Unmarshal(raw, &pong); err != nil || !pong["pong"] {
+		t.Fatalf("ping body = %s, %v", raw, err)
+	}
+	if _, err := b.Request(ctx, "a", "sys.ping", nil); err != nil {
+		t.Fatalf("b->a ping over TLS: %v", err)
+	}
+
+	raw, err = a.Request(ctx, "b", "sys.info", nil)
+	if err != nil {
+		t.Fatalf("sys.info over TLS: %v", err)
+	}
+	var info struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatal(err)
+	}
+	if info.ID != idB.ID || info.Name != "b" {
+		t.Fatalf("sys.info = %+v, want id %s name b", info, idB.ID)
+	}
+
+	id, thread, err := a.SendMessage(ctx, "b", tools.OutgoingMessage{Kind: "command", Text: "hello tls"})
+	if err != nil {
+		t.Fatalf("SendMessage over TLS: %v", err)
+	}
+	msgs, err := b.Inbox().Wait(ctx, inbox.WaitOpts{Mailbox: "default", Timeout: time.Second, Max: 5})
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("inbox after TLS message = %v, %v", msgs, err)
+	}
+	m := msgs[0]
+	if m.ID != id || m.Thread != thread || m.From != idA.ID || m.FromName != "a" || m.Text != "hello tls" {
+		t.Fatalf("delivered message = %+v (want from %s)", m, idA.ID)
+	}
+}
+
+func TestTLSRejectsUntrustedClient(t *testing.T) {
+	_, b, _, cfgB, _, idB := startTLSPair(t)
+	addrs := testutil.FreeAddrs(t, 4)
+	cfgC := &config.Config{
+		Name:     "c",
+		Listen:   addrs[0],
+		LocalAPI: addrs[1],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+	}
+	idC := testutil.InitIdentity(t, cfgC)
+	cfgC.Peers = []config.Peer{{Name: "b", ID: idB.ID, Addr: cfgB.Listen}}
+	c := testutil.StartNode(t, cfgC)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := c.Request(ctx, "b", "sys.ping", nil)
+	if err == nil {
+		t.Fatalf("untrusted node C pinged B over TLS")
+	}
+	if errors.Is(err, envelope.ErrTimeout) {
+		t.Fatalf("C->B failed with timeout instead of handshake rejection: %v", err)
+	}
+	if !strings.Contains(err.Error(), "untrusted peer") && !strings.Contains(err.Error(), "tls:") && !strings.Contains(err.Error(), "certificate") {
+		t.Fatalf("C->B error = %v, want TLS handshake rejection", err)
+	}
+	_ = idC
+	_ = b
+}
+
+func TestTLSPinsExpectedPeerID(t *testing.T) {
+	a, _, _, cfgB, _, idB := startTLSPair(t)
+	// A-like node D knows B's address but trusts a wrong ID for it.
+	other, err := identity.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrs := testutil.FreeAddrs(t, 4)
+	cfgD := &config.Config{
+		Name:     "d",
+		Listen:   addrs[0],
+		LocalAPI: addrs[1],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+	}
+	testutil.InitIdentity(t, cfgD)
+	cfgD.Peers = []config.Peer{{Name: "b", ID: other.ID, Addr: cfgB.Listen}}
+	d := testutil.StartNode(t, cfgD)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = d.Request(ctx, "b", "sys.ping", nil)
+	if err == nil || !strings.Contains(err.Error(), "unexpected peer id") {
+		t.Fatalf("D->B with wrong pinned ID err = %v, want unexpected peer id", err)
+	}
+	if _, err := a.Request(ctx, "b", "sys.ping", nil); err != nil {
+		t.Fatalf("legit A->B broke: %v", err)
+	}
+	_ = idB
+}
+
+func TestSpoofedFromUnauthorized(t *testing.T) {
+	_, b, _, cfgB, idA, idB := startTLSPair(t)
+	other, err := identity.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := envelope.Envelope{
+		V:         1,
+		ID:        envelope.NewID(),
+		Type:      envelope.TypeRequest,
+		From:      other.ID, // claims to be another trusted/known node
+		To:        idB.ID,
+		Method:    "sys.ping",
+		TS:        time.Now().UTC(),
+		TimeoutMS: 5000,
+	}
+	payload, _ := json.Marshal(env)
+	tr := &http.Transport{TLSClientConfig: identity.ClientTLS(idA, idB.ID)}
+	hc := &http.Client{Transport: tr, Timeout: 5 * time.Second}
+	resp, err := hc.Post("https://"+b.Addr()+"/v1/msg", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("raw spoofed request: %v", err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("spoofed from status = %d, want 403 (body %s)", resp.StatusCode, data)
+	}
+	var out envelope.Envelope
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("decode spoofed response: %v", err)
+	}
+	if out.Error == nil || out.Error.Code != envelope.CodeUnauthorized {
+		t.Fatalf("spoofed from error = %+v, want unauthorized", out.Error)
+	}
+	_ = cfgB
+}
+
+func TestNonLoopbackNeedsIdentity(t *testing.T) {
+	cfg := &config.Config{
+		Name:     "a",
+		Listen:   "192.168.0.114:7420",
+		LocalAPI: "127.0.0.1:7422",
+		DataDir:  t.TempDir(),
+		Peers:    []config.Peer{{Name: "b", Addr: "127.0.0.1:7420"}},
+	}
+	_, err := node.New(cfg, nil)
+	if err == nil || !strings.Contains(err.Error(), "identity required") {
+		t.Fatalf("non-loopback without identity err = %v, want identity required", err)
+	}
+}
+
+func TestPeerOutsideSubnetRejected(t *testing.T) {
+	addrs := testutil.FreeAddrs(t, 2)
+	cfg := &config.Config{
+		Name:     "a",
+		Listen:   addrs[0],
+		LocalAPI: addrs[1],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+	}
+	testutil.InitIdentity(t, cfg)
+	other, err := identity.Init(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Peers = []config.Peer{{Name: "far", ID: other.ID, Addr: "10.1.2.3:7420"}}
+	_, err = node.New(cfg, nil)
+	if err == nil || !strings.Contains(err.Error(), "outside listen subnet") {
+		t.Fatalf("outside-subnet peer err = %v, want outside listen subnet", err)
+	}
+}
+
+func TestPingInfoUnknownMethod(t *testing.T) {
+	a, b, _ := startPair(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	raw, err := a.Request(ctx, "b", "sys.ping", nil)
+	if err != nil {
+		t.Fatalf("sys.ping: %v", err)
+	}
+	var pong map[string]bool
+	if err := json.Unmarshal(raw, &pong); err != nil || !pong["pong"] {
+		t.Fatalf("sys.ping body = %s, %v; want pong true", raw, err)
+	}
+
+	raw, err = a.Request(ctx, "b", "sys.info", nil)
+	if err != nil {
+		t.Fatalf("sys.info: %v", err)
+	}
+	var info struct {
+		ID      string   `json:"id"`
+		Name    string   `json:"name"`
+		Version string   `json:"version"`
+		Proto   int      `json:"proto"`
+		Methods []string `json:"methods"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatalf("decode sys.info: %v", err)
+	}
+	if info.ID != "b" || info.Name != "b" || info.Proto != 1 || info.Version != envelope.Version {
+		t.Fatalf("sys.info = %+v", info)
+	}
+	methods := map[string]bool{}
+	for _, m := range info.Methods {
+		methods[m] = true
+	}
+	for _, want := range []string{"sys.ping", "sys.info", "agent.msg"} {
+		if !methods[want] {
+			t.Errorf("sys.info missing method %q: %v", want, info.Methods)
+		}
+	}
+
+	_, err = a.Request(ctx, "b", "test.nope", nil)
+	if !errors.Is(err, envelope.ErrUnknownMethod) {
+		t.Fatalf("unknown method err = %v, want ErrUnknownMethod", err)
+	}
+
+	if _, err := b.Inbox().Wait(ctx, inbox.WaitOpts{Mailbox: "default", Timeout: 10 * time.Millisecond}); err != nil {
+		t.Fatalf("inbox wait: %v", err)
+	}
+}
+
+func TestAgentMsgDialogAndLocalAPI(t *testing.T) {
+	a, b, cfgB := startPair(t)
+	token, err := localapi.LoadToken(cfgB.DataDir)
+	if err != nil {
+		t.Fatalf("load token: %v", err)
+	}
+	clientB := localapi.NewClient("http://"+b.LocalAPIAddr(), token)
+
+	type waitResult struct {
+		raw json.RawMessage
+		err error
+	}
+	waitCh := make(chan waitResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		raw, err := clientB.Call(ctx, "inbox_wait", map[string]any{"timeout_s": 5})
+		waitCh <- waitResult{raw, err}
+	}()
+	// Give the waiter time to register before sending.
+	time.Sleep(100 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	id, thread, err := a.SendMessage(ctx, "b", tools.OutgoingMessage{
+		Kind:    "command",
+		Mailbox: "default",
+		Text:    "hi from a",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if thread != id {
+		t.Fatalf("default thread = %q, want id %q", thread, id)
+	}
+
+	var res waitResult
+	select {
+	case res = <-waitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("inbox_wait did not wake on message")
+	}
+	if res.err != nil {
+		t.Fatalf("inbox_wait: %v", res.err)
+	}
+	var msgs []inbox.Message
+	if err := json.Unmarshal(res.raw, &msgs); err != nil {
+		t.Fatalf("decode inbox_wait: %v (%s)", err, res.raw)
+	}
+	if len(msgs) != 1 {
+		t.Fatalf("inbox_wait returned %d messages, want 1", len(msgs))
+	}
+	m := msgs[0]
+	if m.ID != id || m.Thread != thread || m.Kind != "command" || m.Text != "hi from a" || m.From != "a" || m.FromName != "a" {
+		t.Fatalf("message = %+v", m)
+	}
+
+	raw, err := clientB.Call(ctx, "inbox_ack", map[string]any{"ids": []string{id}})
+	if err != nil {
+		t.Fatalf("inbox_ack: %v", err)
+	}
+	var ack struct {
+		Acked int `json:"acked"`
+	}
+	if err := json.Unmarshal(raw, &ack); err != nil || ack.Acked != 1 {
+		t.Fatalf("inbox_ack = %s, %v; want acked 1", raw, err)
+	}
+	left, err := b.Inbox().Wait(ctx, inbox.WaitOpts{Mailbox: "default", Timeout: 20 * time.Millisecond})
+	if err != nil || len(left) != 0 {
+		t.Fatalf("inbox after ack = %v, %v; want empty", left, err)
+	}
+
+	// peers_list goes through sys.info on peer a.
+	raw, err = clientB.Call(ctx, "peers_list", nil)
+	if err != nil {
+		t.Fatalf("peers_list: %v", err)
+	}
+	var peers []struct {
+		Name    string `json:"name"`
+		Addr    string `json:"addr"`
+		Online  bool   `json:"online"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(raw, &peers); err != nil {
+		t.Fatalf("decode peers_list: %v", err)
+	}
+	if len(peers) != 1 || peers[0].Name != "a" || !peers[0].Online || peers[0].Version != envelope.Version {
+		t.Fatalf("peers_list = %+v", peers)
+	}
+}
+
+func TestLocalAPIAuth(t *testing.T) {
+	_, b, cfgB := startPair(t)
+	url := "http://" + b.LocalAPIAddr() + "/local/v1/call/peers_list"
+
+	// wrong Host with valid-looking request: no token needed to reach Host check
+	req, _ := http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
+	req.Host = "evil.example"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("bad host request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad host status = %d, want 403", resp.StatusCode)
+	}
+
+	// right Host, missing token
+	req, _ = http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("missing token request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing token status = %d, want 403", resp.StatusCode)
+	}
+
+	// wrong token
+	req, _ = http.NewRequest(http.MethodPost, url, strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer wrong")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("wrong token request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("wrong token status = %d, want 403", resp.StatusCode)
+	}
+
+	// unknown tool with valid token -> 404
+	token, err := localapi.LoadToken(cfgB.DataDir)
+	if err != nil {
+		t.Fatalf("token: %v", err)
+	}
+	req, _ = http.NewRequest(http.MethodPost, "http://"+b.LocalAPIAddr()+"/local/v1/call/nope", strings.NewReader("{}"))
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("unknown tool request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown tool status = %d, want 404", resp.StatusCode)
+	}
+}
+func TestTooLarge(t *testing.T) {
+	a, _, _ := startPair(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := a.Request(ctx, "b", "sys.ping", map[string]string{"x": strings.Repeat("x", envelope.MaxSize+64)})
+	if !errors.Is(err, envelope.ErrTooLarge) {
+		t.Fatalf("oversize envelope err = %v, want ErrTooLarge", err)
+	}
+	_, _, err = a.SendMessage(ctx, "b", tools.OutgoingMessage{
+		Kind:    "message",
+		Mailbox: "default",
+		Text:    strings.Repeat("y", 300<<10),
+	})
+	if !errors.Is(err, envelope.ErrTooLarge) {
+		t.Fatalf("oversize agent.msg err = %v, want ErrTooLarge", err)
+	}
+}
+
+func TestSlowHandlerTimeout(t *testing.T) {
+	a, b, _ := startPair(t)
+	err := b.Handle("test.slow", func(ctx context.Context, from string, body json.RawMessage) (any, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+
+	// Server-side handler timeout: request envelope asks for 60 ms, client waits longer.
+	env := envelope.Envelope{
+		V:         1,
+		ID:        envelope.NewID(),
+		Type:      envelope.TypeRequest,
+		From:      "a",
+		To:        "b",
+		Method:    "test.slow",
+		TS:        time.Now().UTC(),
+		TimeoutMS: 60,
+	}
+	payload, _ := json.Marshal(env)
+	hc := &http.Client{Timeout: 5 * time.Second}
+	resp, err := hc.Post("http://"+b.Addr()+"/v1/msg", "application/json", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("raw slow request: %v", err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("slow handler HTTP %d, want 504 (body %s)", resp.StatusCode, data)
+	}
+	var out envelope.Envelope
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("decode slow response: %v", err)
+	}
+	if out.Error == nil || out.Error.Code != envelope.CodeTimeout {
+		t.Fatalf("slow response error = %+v, want timeout", out.Error)
+	}
+
+	// Client-side deadline also maps to timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	_, err = a.Request(ctx, "b", "test.slow", nil)
+	if !errors.Is(err, envelope.ErrTimeout) {
+		t.Fatalf("client timeout err = %v, want ErrTimeout", err)
+	}
+}
+
+func TestBusyWhenSemaphoreFull(t *testing.T) {
+	a, b, _ := startPair(t)
+	release := make(chan struct{})
+	entered := make(chan struct{}, 32)
+	err := b.Handle("test.block", func(ctx context.Context, from string, body json.RawMessage) (any, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+			return "ok", nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	results := make(chan error, 32)
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, err := a.Request(ctx, "b", "test.block", nil)
+			results <- err
+		}()
+	}
+	for i := 0; i < 32; i++ {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("only %d handlers entered", i)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, err = a.Request(ctx, "b", "test.block", nil)
+	cancel()
+	if !errors.Is(err, envelope.ErrBusy) {
+		close(release)
+		t.Fatalf("33rd request err = %v, want ErrBusy", err)
+	}
+
+	close(release)
+	wg.Wait()
+	close(results)
+	for err := range results {
+		if err != nil {
+			t.Errorf("blocked request failed: %v", err)
+		}
+	}
+}

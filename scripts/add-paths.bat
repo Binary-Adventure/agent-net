@@ -1,0 +1,5 @@
+@echo off
+setlocal
+set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -Command "$candidates = @((Join-Path $env:LOCALAPPDATA 'Programs\go\bin'), (Join-Path $env:APPDATA 'npm'), (Join-Path $env:LOCALAPPDATA 'agentnet'), (Join-Path $env:USERPROFILE 'go\bin')); $targets = @(); foreach ($p in $candidates) { if (Test-Path -LiteralPath $p) { $targets += $p } }; $userPath = [Environment]::GetEnvironmentVariable('Path', 'User'); $parts = @(); if ($userPath) { $parts = @($userPath -split ';' | Where-Object { $_.Trim() -ne '' }) }; $changed = $false; foreach ($p in $targets) { $norm = $p.TrimEnd('\'); $exists = $false; foreach ($old in $parts) { if ($old.TrimEnd('\') -ieq $norm) { $exists = $true; break } }; if (-not $exists) { $parts += $p; $changed = $true; Write-Host ('added: ' + $p) } else { Write-Host ('ok, already in PATH: ' + $p) } }; if ($changed) { [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User'); Write-Host 'User PATH updated. Open a new terminal to use it.' } else { Write-Host 'User PATH already contains all present paths.' }"
+exit /b %errorlevel%
