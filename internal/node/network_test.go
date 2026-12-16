@@ -1,9 +1,13 @@
 package node_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -43,6 +47,10 @@ func startNetworkNode(t *testing.T, name string, srv *relay.Server, token string
 	t.Helper()
 	addrs := testutil.FreeAddrs(t, 2)
 	root := t.TempDir()
+	share := filepath.Join(root, "share")
+	if err := os.MkdirAll(share, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cfg := &config.Config{
 		Name:        name,
 		Listen:      addrs[0],
@@ -50,6 +58,7 @@ func startNetworkNode(t *testing.T, name string, srv *relay.Server, token string
 		DataDir:     filepath.Join(root, "data"),
 		WaitMaxS:    120,
 		IncomingDir: filepath.Join(root, "incoming"),
+		ShareRoots:  []string{share},
 		Network: &config.NetworkConfig{
 			RelayURL:     "https://" + srv.Addr(),
 			RelayID:      srv.ID(),
@@ -159,6 +168,106 @@ func TestNetworkOfflineSpoolDeliveredOnReconnect(t *testing.T) {
 	msgs, err := b2.Inbox().Wait(ctx, inbox.WaitOpts{Mailbox: "default", Max: 5, Timeout: 5 * time.Second})
 	if err != nil || len(msgs) != 1 || msgs[0].Text != "offline hello" {
 		t.Fatalf("restarted B inbox = %+v, %v; want spooled offline hello", msgs, err)
+	}
+}
+
+func waitReceived(t *testing.T, n *node.Node, want int) []string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if recs := n.ReceivedDatasets(); len(recs) >= want {
+			names := make([]string, 0, len(recs))
+			for _, r := range recs {
+				names = append(names, r.Name)
+			}
+			return names
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("receiver got %d datasets, want %d", len(n.ReceivedDatasets()), want)
+	return nil
+}
+
+func TestNetworkDatasetFileAndDirOverRelay(t *testing.T) {
+	srv := startRelayForTest(t, "net-token")
+	a, cfgA := startNetworkNode(t, "alpha", srv, "net-token")
+	b, cfgB := startNetworkNode(t, "beta", srv, "net-token")
+	waitForResolve(t, a, "beta")
+	waitForResolve(t, b, "alpha")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	fileContent := []byte("relay dataset payload\n")
+	filePath := filepath.Join(cfgA.ShareRoots[0], "relay.txt")
+	if err := os.WriteFile(filePath, fileContent, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(fileContent)
+	wantSHA := hex.EncodeToString(sum[:])
+	id, err := a.SendDataset(ctx, "beta", filePath, "default", "thread-ds", "relay note")
+	if err != nil {
+		t.Fatalf("SendDataset file over relay: %v", err)
+	}
+	st := waitTransfer(t, a, id)
+	if st.State != "done" || st.Bytes != int64(len(fileContent)) || st.Total != int64(len(fileContent)) {
+		t.Fatalf("sender file status = %+v", st)
+	}
+	waitReceived(t, b, 1)
+	recs := b.ReceivedDatasets()
+	rec := recs[0]
+	if rec.Name != "relay.txt" || rec.SHA256 != wantSHA || rec.From != a.ID() || rec.FromName != "alpha" || rec.Note != "relay note" {
+		t.Fatalf("received metadata = %+v", rec)
+	}
+	if got, err := os.ReadFile(rec.Path); err != nil || !bytes.Equal(got, fileContent) {
+		t.Fatalf("received file = %q, %v", got, err)
+	}
+	if !strings.HasPrefix(rec.Path, cfgB.IncomingDir) {
+		t.Fatalf("received path %s outside incoming dir %s", rec.Path, cfgB.IncomingDir)
+	}
+	msgs, err := b.Inbox().Wait(ctx, inbox.WaitOpts{Mailbox: "default", Thread: "thread-ds", Max: 5, Timeout: 2 * time.Second})
+	if err != nil || len(msgs) != 1 || msgs[0].Kind != "dataset" || msgs[0].Dataset == nil || msgs[0].Dataset.Path != rec.Path || msgs[0].Dataset.SHA256 != wantSHA {
+		t.Fatalf("relay dataset inbox message = %+v, %v", msgs, err)
+	}
+
+	// Directory packed as tar and extracted on the peer.
+	dirSrc := filepath.Join(cfgA.ShareRoots[0], "relaydir")
+	if err := os.MkdirAll(filepath.Join(dirSrc, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wantFiles := map[string]string{"a.txt": "alpha", "sub/b.txt": "beta"}
+	for rel, body := range wantFiles {
+		if err := os.WriteFile(filepath.Join(dirSrc, filepath.FromSlash(rel)), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id2, err := a.SendDataset(ctx, "beta", dirSrc, "data", "", "dir note")
+	if err != nil {
+		t.Fatalf("SendDataset dir over relay: %v", err)
+	}
+	if st := waitTransfer(t, a, id2); st.State != "done" {
+		t.Fatalf("sender dir status = %+v", st)
+	}
+	waitReceived(t, b, 2)
+	var dirRec *struct{ Path string }
+	for _, r := range b.ReceivedDatasets() {
+		if r.Name == "relaydir" {
+			rr := r
+			dirPath := rr.Path
+			dirRec = &struct{ Path string }{dirPath}
+		}
+	}
+	if dirRec == nil {
+		t.Fatalf("relaydir not received: %+v", b.ReceivedDatasets())
+	}
+	for rel, want := range wantFiles {
+		got, err := os.ReadFile(filepath.Join(dirRec.Path, filepath.FromSlash(rel)))
+		if err != nil || string(got) != want {
+			t.Fatalf("extracted %s = %q, %v; want %q", rel, got, err, want)
+		}
+	}
+	msgs, err = b.Inbox().Wait(ctx, inbox.WaitOpts{Mailbox: "data", Max: 5, Timeout: 2 * time.Second})
+	if err != nil || len(msgs) != 1 || msgs[0].Kind != "dataset" || msgs[0].Dataset == nil || msgs[0].Dataset.Path != dirRec.Path {
+		t.Fatalf("relay dir inbox message = %+v, %v", msgs, err)
 	}
 }
 

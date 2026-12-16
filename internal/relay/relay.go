@@ -29,6 +29,9 @@ const (
 	DefaultMaxEnvelopesPerNode = 500
 	DefaultMaxEnvelopeBytes    = 1 << 20
 	DefaultPollWaitMaxS        = 25
+	DefaultMaxBlobBytes        = int64(20) << 30
+	DefaultMaxBlobStorageBytes = int64(40) << 30
+	DefaultBlobTTLHours        = 168
 	onlineWindow               = 45 * time.Second
 )
 
@@ -41,6 +44,9 @@ type Config struct {
 	MaxEnvelopesPerNode int    `json:"max_envelopes_per_node,omitempty"`
 	MaxEnvelopeBytes    int    `json:"max_envelope_bytes,omitempty"`
 	PollWaitMaxS        int    `json:"poll_wait_max_s,omitempty"`
+	MaxBlobBytes        int64  `json:"max_blob_bytes,omitempty"`
+	MaxBlobStorageBytes int64  `json:"max_blob_storage_bytes,omitempty"`
+	BlobTTLHours        int    `json:"blob_ttl_hours,omitempty"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -81,6 +87,15 @@ func (c *Config) ApplyDefaults() {
 	if c.PollWaitMaxS == 0 {
 		c.PollWaitMaxS = DefaultPollWaitMaxS
 	}
+	if c.MaxBlobBytes <= 0 {
+		c.MaxBlobBytes = DefaultMaxBlobBytes
+	}
+	if c.MaxBlobStorageBytes <= 0 {
+		c.MaxBlobStorageBytes = DefaultMaxBlobStorageBytes
+	}
+	if c.BlobTTLHours <= 0 {
+		c.BlobTTLHours = DefaultBlobTTLHours
+	}
 }
 
 func (c *Config) Validate() error {
@@ -93,7 +108,8 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.NetworkToken) == "" {
 		return errors.New("relay config: network_token is required")
 	}
-	if c.MessageTTLHours <= 0 || c.MaxEnvelopesPerNode <= 0 || c.MaxEnvelopeBytes <= 0 || c.PollWaitMaxS <= 0 {
+	if c.MessageTTLHours <= 0 || c.MaxEnvelopesPerNode <= 0 || c.MaxEnvelopeBytes <= 0 || c.PollWaitMaxS <= 0 ||
+		c.MaxBlobBytes <= 0 || c.MaxBlobStorageBytes <= 0 || c.BlobTTLHours <= 0 {
 		return errors.New("relay config: limits must be positive")
 	}
 	return nil
@@ -126,6 +142,7 @@ type Server struct {
 	id      *identity.Identity
 	log     *slog.Logger
 	spool   string
+	blobs   string
 	nodes   string
 	now     func() time.Time
 	tlsConf *tls.Config
@@ -168,6 +185,10 @@ func NewServer(cfg *Config, logger *slog.Logger) (*Server, error) {
 	if err := os.MkdirAll(spoolDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create spool: %w", err)
 	}
+	blobDir := filepath.Join(cp.DataDir, "blobs")
+	if err := os.MkdirAll(blobDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create blobs dir: %w", err)
+	}
 	cert := tls.Certificate{Certificate: [][]byte{id.Cert.Raw}, PrivateKey: id.Key, Leaf: id.Cert}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
@@ -175,6 +196,7 @@ func NewServer(cfg *Config, logger *slog.Logger) (*Server, error) {
 		id:          id,
 		log:         logger,
 		spool:       spoolDir,
+		blobs:       blobDir,
 		nodes:       filepath.Join(cp.DataDir, "nodes.json"),
 		now:         time.Now,
 		tlsConf:     &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
@@ -353,6 +375,22 @@ func (s *Server) cleanupExpired() {
 			}
 		}
 	}
+	blobEntries, err := os.ReadDir(s.blobs)
+	if err == nil {
+		cutoff := now.Add(-time.Duration(s.cfg.BlobTTLHours) * time.Hour)
+		for _, ent := range blobEntries {
+			if ent.IsDir() {
+				continue
+			}
+			info, err := ent.Info()
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Before(cutoff) {
+				_ = os.Remove(filepath.Join(s.blobs, ent.Name()))
+			}
+		}
+	}
 }
 
 func (s *Server) queueEnvelope(to, from string, raw json.RawMessage, id string) (bool, error) {
@@ -477,6 +515,9 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("POST /v1/relay/send", s.handleSend)
 	mux.HandleFunc("GET /v1/relay/poll", s.handlePoll)
 	mux.HandleFunc("POST /v1/relay/ack", s.handleAck)
+	mux.HandleFunc("PUT /v1/relay/blob/{tid}", s.handleBlobPut)
+	mux.HandleFunc("GET /v1/relay/blob/{tid}", s.handleBlobGet)
+	mux.HandleFunc("DELETE /v1/relay/blob/{tid}", s.handleBlobDelete)
 	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		if err := s.srv.Serve(s.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -771,4 +812,206 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"acked": acked})
+}
+
+func (s *Server) blobStorageUsed(skipTid string) int64 {
+	entries, err := os.ReadDir(s.blobs)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if name == skipTid || name == skipTid+".part" {
+			continue
+		}
+		if info, err := ent.Info(); err == nil {
+			total += info.Size()
+		}
+	}
+	return total
+}
+
+func (s *Server) handleBlobPut(w http.ResponseWriter, r *http.Request) {
+	if !s.authed(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "bad network token")
+		return
+	}
+	tid := r.PathValue("tid")
+	if !validHexID(tid) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid blob id")
+		return
+	}
+	offset := int64(0)
+	if raw := r.Header.Get("X-Offset"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeErr(w, http.StatusBadRequest, "bad_request", "invalid X-Offset")
+			return
+		}
+		offset = v
+	}
+	if r.ContentLength < 0 {
+		writeErr(w, http.StatusBadRequest, "bad_request", "Content-Length required")
+		return
+	}
+	finalPath := filepath.Join(s.blobs, tid)
+	partPath := finalPath + ".part"
+	if info, err := os.Stat(finalPath); err == nil {
+		size := info.Size()
+		if offset == size && r.ContentLength == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "size": size})
+			return
+		}
+		w.Header().Set("X-Offset", strconv.FormatInt(size, 10))
+		writeErr(w, http.StatusConflict, "conflict", "blob already exists")
+		return
+	} else if !os.IsNotExist(err) {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	cur := int64(0)
+	if info, err := os.Stat(partPath); err == nil {
+		cur = info.Size()
+	} else if !os.IsNotExist(err) {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	if offset != cur {
+		w.Header().Set("X-Offset", strconv.FormatInt(cur, 10))
+		writeErr(w, http.StatusConflict, "conflict", "offset mismatch")
+		return
+	}
+	if offset+r.ContentLength > s.cfg.MaxBlobBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "too_large", "blob exceeds max_blob_bytes")
+		return
+	}
+	if s.blobStorageUsed(tid)+cur+r.ContentLength > s.cfg.MaxBlobStorageBytes {
+		writeErr(w, http.StatusTooManyRequests, "quota_exceeded", "blob storage quota exceeded")
+		return
+	}
+	f, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		f.Close()
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	remaining := r.ContentLength
+	buf := make([]byte, 1<<20)
+	var got int64
+	var readErr error
+	for got < remaining {
+		want := remaining - got
+		if want > int64(len(buf)) {
+			want = int64(len(buf))
+		}
+		n, err := r.Body.Read(buf[:want])
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				f.Close()
+				writeErr(w, http.StatusInternalServerError, "internal", "write blob: "+werr.Error())
+				return
+			}
+			got += int64(n)
+		}
+		if got >= remaining {
+			break
+		}
+		if err != nil {
+			readErr = err
+			break
+		}
+	}
+	closeErr := f.Close()
+	if readErr != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "upload interrupted: "+readErr.Error())
+		return
+	}
+	if closeErr != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", closeErr.Error())
+		return
+	}
+	if err := os.Rename(partPath, finalPath); err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "size": offset + got})
+}
+
+func (s *Server) handleBlobGet(w http.ResponseWriter, r *http.Request) {
+	if !s.authed(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "bad network token")
+		return
+	}
+	tid := r.PathValue("tid")
+	if !validHexID(tid) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid blob id")
+		return
+	}
+	offset := int64(0)
+	if raw := r.Header.Get("X-Offset"); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeErr(w, http.StatusBadRequest, "bad_request", "invalid X-Offset")
+			return
+		}
+		offset = v
+	}
+	path := filepath.Join(s.blobs, tid)
+	info, err := os.Stat(path)
+	if os.IsNotExist(err) {
+		writeErr(w, http.StatusNotFound, "not_found", "blob not found")
+		return
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	if offset > info.Size() {
+		writeErr(w, http.StatusBadRequest, "bad_request", "offset beyond blob size")
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	defer f.Close()
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(info.Size()-offset, 10))
+	w.Header().Set("X-Offset", strconv.FormatInt(offset, 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.CopyN(w, f, info.Size()-offset)
+}
+
+func (s *Server) handleBlobDelete(w http.ResponseWriter, r *http.Request) {
+	if !s.authed(r) {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "bad network token")
+		return
+	}
+	tid := r.PathValue("tid")
+	if !validHexID(tid) {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid blob id")
+		return
+	}
+	deleted := false
+	for _, p := range []string{filepath.Join(s.blobs, tid), filepath.Join(s.blobs, tid+".part")} {
+		if err := os.Remove(p); err == nil {
+			deleted = true
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 }

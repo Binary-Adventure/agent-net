@@ -3,11 +3,15 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -233,6 +237,170 @@ func TestRelayAuthLimitsAndTTL(t *testing.T) {
 	}
 }
 
+func TestBlobUploadResumeDownloadQuotaCleanup(t *testing.T) {
+	srv := newTestServer(t, func(c *Config) {
+		c.MaxBlobBytes = 100
+		c.MaxBlobStorageBytes = 150
+		c.BlobTTLHours = 1
+	})
+	c := newClient(t, srv, srv.ID())
+	base := "https://" + srv.Addr()
+	tid := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+	content := bytes.Repeat([]byte("0123456789"), 4) // 40 bytes
+
+	putReq := func(tid string, offset int64, body []byte, fullLen int64) (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPut, base+"/v1/relay/blob/"+tid, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.ContentLength = fullLen
+		req.Header.Set("Authorization", "Bearer test-token")
+		req.Header.Set("X-Offset", strconv.FormatInt(offset, 10))
+		return c.Do(req)
+	}
+	// Wrong token.
+	req, _ := http.NewRequest(http.MethodPut, base+"/v1/relay/blob/"+tid, bytes.NewReader(content))
+	req.ContentLength = int64(len(content))
+	resp, err := c.Do(req)
+	if err == nil {
+		if resp.StatusCode != 401 {
+			t.Fatalf("blob PUT without token status = %d, want 401", resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+
+	// Truncated upload keeps partial for resume (raw TLS request cut mid-body).
+	conn, err := tls.Dial("tcp", srv.Addr(), PinnedTLSConfig(srv.ID()))
+	if err != nil {
+		t.Fatalf("raw TLS dial: %v", err)
+	}
+	head := fmt.Sprintf("PUT /v1/relay/blob/%s HTTP/1.1\r\nHost: relay\r\nAuthorization: Bearer test-token\r\nX-Offset: 0\r\nContent-Length: %d\r\n\r\n", tid, len(content))
+	if _, err := conn.Write([]byte(head)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(content[:20]); err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	partPath := filepath.Join(srv.blobs, tid+".part")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		info, statErr := os.Stat(partPath)
+		if statErr == nil && info.Size() == 20 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("partial blob not persisted with 20 bytes: %v", statErr)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Offset 0 on existing partial returns 409 with X-Offset 20.
+	resp, err = putReq(tid, 0, content, int64(len(content)))
+	if err != nil {
+		t.Fatalf("conflict PUT: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 409 || resp.Header.Get("X-Offset") != "20" {
+		t.Fatalf("conflict PUT status=%d X-Offset=%q, want 409 with 20", resp.StatusCode, resp.Header.Get("X-Offset"))
+	}
+	// Resume from 20.
+	resp, err = putReq(tid, 20, content[20:], int64(len(content)-20))
+	if err != nil {
+		t.Fatalf("resume PUT: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("resume PUT status = %d", resp.StatusCode)
+	}
+	// Download full and from offset.
+	req, _ = http.NewRequest(http.MethodGet, base+"/v1/relay/blob/"+tid, nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err = c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.Equal(got, content) {
+		t.Fatalf("GET blob = %d %q", resp.StatusCode, got)
+	}
+	req, _ = http.NewRequest(http.MethodGet, base+"/v1/relay/blob/"+tid, nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	req.Header.Set("X-Offset", "15")
+	resp, err = c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.Equal(got, content[15:]) {
+		t.Fatalf("GET blob offset = %d %q", resp.StatusCode, got)
+	}
+
+	// Oversize per blob.
+	bigTid := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"
+	resp, err = putReq(bigTid, 0, bytes.Repeat([]byte("x"), 101), 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 413 {
+		t.Fatalf("oversize blob status = %d, want 413", resp.StatusCode)
+	}
+	// Fill storage quota: tid 40 + second 100 = 140 <= 150; third 20 exceeds.
+	secondTid := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3"
+	resp, err = putReq(secondTid, 0, bytes.Repeat([]byte("y"), 100), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("second blob status = %d", resp.StatusCode)
+	}
+	thirdTid := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4"
+	resp, err = putReq(thirdTid, 0, bytes.Repeat([]byte("z"), 20), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 429 {
+		t.Fatalf("quota blob status = %d, want 429", resp.StatusCode)
+	}
+	// Delete frees quota and GET returns 404.
+	req, _ = http.NewRequest(http.MethodDelete, base+"/v1/relay/blob/"+secondTid, nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err = c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("delete blob status = %d", resp.StatusCode)
+	}
+	req, _ = http.NewRequest(http.MethodGet, base+"/v1/relay/blob/"+secondTid, nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err = c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("GET deleted blob status = %d, want 404", resp.StatusCode)
+	}
+	// TTL cleanup removes remaining blobs.
+	srv.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	srv.cleanupExpired()
+	req, _ = http.NewRequest(http.MethodGet, base+"/v1/relay/blob/"+tid, nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	resp, err = c.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("GET expired blob status = %d, want 404", resp.StatusCode)
+	}
+}
 func TestPinnedTLSNeedsRelayID(t *testing.T) {
 	srv := newTestServer(t, nil)
 	tr := &http.Transport{TLSClientConfig: PinnedTLSConfig(nodeA)}

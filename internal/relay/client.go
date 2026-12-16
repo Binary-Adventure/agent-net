@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -207,4 +208,123 @@ func (c *Client) Ack(ctx context.Context, ids []string) (int, error) {
 		return 0, err
 	}
 	return out.Acked, nil
+}
+
+type OffsetConflictError struct {
+	Offset int64
+}
+
+func (e *OffsetConflictError) Error() string {
+	return fmt.Sprintf("relay blob offset conflict: current offset %d", e.Offset)
+}
+
+func (c *Client) authReq(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	if c.nodeID != "" {
+		req.Header.Set("X-Agentnet-Node", c.nodeID)
+	}
+	return req, nil
+}
+
+// PutBlob uploads bytes [offset, totalSize) of blob tid. On an offset
+// mismatch it returns *OffsetConflictError with the receiver's current offset.
+func (c *Client) PutBlob(ctx context.Context, tid string, offset, totalSize int64, body io.Reader) error {
+	path := "/v1/relay/blob/" + url.PathEscape(tid)
+	req, err := c.authReq(ctx, http.MethodPut, path, body)
+	if err != nil {
+		return err
+	}
+	req.ContentLength = totalSize - offset
+	req.Header.Set("X-Offset", strconv.FormatInt(offset, 10))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			return envelope.NewError(envelope.CodeTimeout, err.Error())
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ctx.Err()
+		}
+		return envelope.NewError(envelope.CodeInternal, "relay blob upload: "+err.Error())
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode == http.StatusOK {
+		return nil
+	}
+	if resp.StatusCode == http.StatusConflict {
+		if raw := resp.Header.Get("X-Offset"); raw != "" {
+			if off, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				return &OffsetConflictError{Offset: off}
+			}
+		}
+	}
+	return parseBlobError(resp.StatusCode, data)
+}
+
+func parseBlobError(status int, data []byte) error {
+	var er struct {
+		Error *relayAPIError `json:"error"`
+	}
+	_ = json.Unmarshal(data, &er)
+	if er.Error != nil {
+		code := er.Error.Code
+		switch er.Error.Code {
+		case "unauthorized":
+			code = string(envelope.CodeUnauthorized)
+		case "bad_request":
+			code = string(envelope.CodeBadRequest)
+		case "too_large":
+			code = string(envelope.CodeTooLarge)
+		case "quota_exceeded":
+			code = string(envelope.CodeQuotaExceeded)
+		}
+		return envelope.NewError(envelope.Code(code), er.Error.Message)
+	}
+	return envelope.NewError(envelope.CodeInternal, fmt.Sprintf("relay blob HTTP %d", status))
+}
+
+// GetBlob opens blob tid starting at offset; caller closes the body.
+func (c *Client) GetBlob(ctx context.Context, tid string, offset int64) (io.ReadCloser, int64, error) {
+	path := "/v1/relay/blob/" + url.PathEscape(tid)
+	req, err := c.authReq(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("X-Offset", strconv.FormatInt(offset, 10))
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, 0, ctx.Err()
+		}
+		return nil, 0, envelope.NewError(envelope.CodeInternal, "relay blob download: "+err.Error())
+	}
+	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		return nil, 0, parseBlobError(resp.StatusCode, data)
+	}
+	return resp.Body, resp.ContentLength, nil
+}
+
+func (c *Client) DeleteBlob(ctx context.Context, tid string) error {
+	path := "/v1/relay/blob/" + url.PathEscape(tid)
+	req, err := c.authReq(ctx, http.MethodDelete, path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return envelope.NewError(envelope.CodeInternal, "relay blob delete: "+err.Error())
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
+	return parseBlobError(resp.StatusCode, data)
 }

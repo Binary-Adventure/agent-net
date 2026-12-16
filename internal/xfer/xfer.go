@@ -76,6 +76,16 @@ type Remote interface {
 	TransferPut(ctx context.Context, peer config.Peer, tid string, offset, size int64, body io.Reader) error
 }
 
+type RelayRemote interface {
+	RelaySend(ctx context.Context, peer config.Peer, offer Offer, open func(offset int64) (io.ReadCloser, error), progress func(int64)) error
+	RelayOpenBlob(ctx context.Context, tid string, offset int64) (io.ReadCloser, error)
+	RelayDeleteBlob(ctx context.Context, tid string) error
+}
+
+type peerResolver interface {
+	ResolvePeer(to string) (config.Peer, bool)
+}
+
 type incomingState struct {
 	PeerID   string
 	PeerName string
@@ -104,8 +114,9 @@ type Manager struct {
 	statusOrder []string
 	received    map[string]ReceivedDataset
 
-	incMu  sync.Mutex
-	offers map[string]*incomingState
+	incMu       sync.Mutex
+	offers      map[string]*incomingState
+	relayActive map[string]bool
 }
 
 func New(cfg *config.Config, box *inbox.Store, remote Remote, logger *slog.Logger) (*Manager, error) {
@@ -166,6 +177,7 @@ func New(cfg *config.Config, box *inbox.Store, remote Remote, logger *slog.Logge
 		statuses:    map[string]*Status{},
 		received:    map[string]ReceivedDataset{},
 		offers:      map[string]*incomingState{},
+		relayActive: map[string]bool{},
 	}
 	m.loadReceived()
 	m.cleanupPartials()
@@ -286,6 +298,11 @@ func (m *Manager) Send(ctx context.Context, to, path, mailbox, thread, note stri
 	_ = ctx
 	peer, ok := m.cfg.Resolve(to)
 	if !ok {
+		if pr, ok2 := m.remote.(peerResolver); ok2 {
+			peer, ok = pr.ResolvePeer(to)
+		}
+	}
+	if !ok {
 		return "", envelope.NewError(envelope.CodeBadRequest, "unknown peer: "+to)
 	}
 	if mailbox == "" {
@@ -405,7 +422,7 @@ func fatalTransferError(err error) bool {
 	var ee *envelope.Error
 	if errors.As(err, &ee) {
 		switch ee.Code {
-		case envelope.CodeUnauthorized, envelope.CodeTooLarge, envelope.CodeChecksumMismatch, envelope.CodeBadRequest, envelope.CodeUnknownMethod:
+		case envelope.CodeUnauthorized, envelope.CodeTooLarge, envelope.CodeChecksumMismatch, envelope.CodeBadRequest, envelope.CodeUnknownMethod, envelope.Code("not_found"):
 			return true
 		}
 	}
@@ -450,6 +467,16 @@ func (m *Manager) runOutgoing(statusID string, peer config.Peer, srcPath, name, 
 		s.Total = size
 		s.State = "sending"
 	})
+
+	if peer.Addr == "" {
+		rr, ok := m.remote.(RelayRemote)
+		if !ok {
+			m.failStatus(statusID, "relay transfer is not supported")
+			return
+		}
+		m.runRelayOutgoing(statusID, peer, offer, uploadPath, rr)
+		return
+	}
 
 	var lastErr error
 	attempts := len(m.backoff) + 1
@@ -533,6 +560,247 @@ func (m *Manager) runOutgoing(statusID string, peer config.Peer, srcPath, name, 
 		lastErr = errors.New("transfer failed")
 	}
 	m.failStatus(statusID, lastErr.Error())
+}
+
+func (m *Manager) runRelayOutgoing(statusID string, peer config.Peer, offer Offer, uploadPath string, rr RelayRemote) {
+	open := func(offset int64) (io.ReadCloser, error) {
+		f, err := os.Open(uploadPath)
+		if err != nil {
+			return nil, err
+		}
+		if offset > 0 {
+			if _, err := f.Seek(offset, io.SeekStart); err != nil {
+				f.Close()
+				return nil, err
+			}
+		}
+		return f, nil
+	}
+	progress := func(n int64) {
+		m.updateStatus(statusID, func(s *Status) {
+			if n > s.Bytes {
+				s.Bytes = n
+			}
+		})
+	}
+	attempts := len(m.backoff) + 1
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(m.backoff[attempt-1])
+			select {
+			case <-timer.C:
+			case <-m.ctx.Done():
+				timer.Stop()
+				m.failStatus(statusID, "canceled")
+				return
+			}
+		}
+		if m.ctx.Err() != nil {
+			m.failStatus(statusID, "canceled")
+			return
+		}
+		err := rr.RelaySend(m.ctx, peer, offer, open, progress)
+		if err == nil {
+			m.updateStatus(statusID, func(s *Status) {
+				s.Bytes = offer.Size
+				s.State = "done"
+				s.Error = ""
+			})
+			return
+		}
+		lastErr = err
+		if fatalTransferError(err) {
+			m.failStatus(statusID, err.Error())
+			return
+		}
+	}
+	if lastErr == nil {
+		lastErr = errors.New("relay transfer failed")
+	}
+	m.failStatus(statusID, lastErr.Error())
+}
+
+func (m *Manager) deleteRelayBlob(rr RelayRemote, tid string) {
+	dctx, cancel := context.WithTimeout(m.ctx, 15*time.Second)
+	defer cancel()
+	if err := rr.RelayDeleteBlob(dctx, tid); err != nil {
+		m.log.Warn("relay blob delete failed", "tid", tid, "err", err)
+	}
+}
+
+// StartBlobDownload handles an xfer.blob event from a network peer: validates
+// the offer, queues a background download from the relay and returns promptly.
+func (m *Manager) StartBlobDownload(fromID, fromName string, body json.RawMessage) error {
+	var offer Offer
+	if err := json.Unmarshal(body, &offer); err != nil {
+		return envelope.NewError(envelope.CodeBadRequest, "bad blob offer body: "+err.Error())
+	}
+	if err := validateOffer(&offer, m.maxBytes); err != nil {
+		return err
+	}
+	rr, ok := m.remote.(RelayRemote)
+	if !ok {
+		return envelope.NewError(envelope.CodeBadRequest, "relay download is not supported")
+	}
+	m.mu.Lock()
+	_, done := m.received[offer.Tid]
+	m.mu.Unlock()
+	if done {
+		return nil
+	}
+	m.incMu.Lock()
+	if m.relayActive[offer.Tid] {
+		m.incMu.Unlock()
+		return nil
+	}
+	m.relayActive[offer.Tid] = true
+	m.incMu.Unlock()
+	st := &incomingState{PeerID: fromID, PeerName: fromName, Offer: offer}
+	m.setIncomingStatus(offer.Tid, st, "receiving", 0, offer.Size, "")
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		defer func() {
+			m.incMu.Lock()
+			delete(m.relayActive, offer.Tid)
+			m.incMu.Unlock()
+		}()
+		m.runBlobDownload(rr, fromID, fromName, offer, st)
+	}()
+	return nil
+}
+
+func (m *Manager) runBlobDownload(rr RelayRemote, fromID, fromName string, offer Offer, st *incomingState) {
+	select {
+	case m.incomingSem <- struct{}{}:
+		defer func() { <-m.incomingSem }()
+	case <-m.ctx.Done():
+		m.setIncomingStatus(offer.Tid, st, "failed", 0, offer.Size, "canceled")
+		return
+	}
+	partialPath := filepath.Join(m.incomingDir, ".partial", offer.Tid)
+	cur := int64(0)
+	if info, err := os.Stat(partialPath); err == nil {
+		cur = info.Size()
+		if cur > offer.Size {
+			_ = os.Remove(partialPath)
+			cur = 0
+		}
+	}
+	attempts := len(m.backoff) + 1
+	var lastErr error
+	complete := false
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(m.backoff[attempt-1])
+			select {
+			case <-timer.C:
+			case <-m.ctx.Done():
+				timer.Stop()
+				m.setIncomingStatus(offer.Tid, st, "failed", cur, offer.Size, "canceled")
+				return
+			}
+		}
+		if m.ctx.Err() != nil {
+			m.setIncomingStatus(offer.Tid, st, "failed", cur, offer.Size, "canceled")
+			return
+		}
+		rc, err := rr.RelayOpenBlob(m.ctx, offer.Tid, cur)
+		if err != nil {
+			lastErr = err
+			if fatalTransferError(err) {
+				break
+			}
+			continue
+		}
+		f, err := os.OpenFile(partialPath, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			rc.Close()
+			lastErr = err
+			continue
+		}
+		if _, err := f.Seek(cur, io.SeekStart); err != nil {
+			f.Close()
+			rc.Close()
+			lastErr = err
+			continue
+		}
+		buf := make([]byte, readChunk)
+		var readErr error
+		for {
+			n, rerr := rc.Read(buf)
+			if n > 0 {
+				if _, werr := f.Write(buf[:n]); werr != nil {
+					readErr = werr
+					break
+				}
+				cur += int64(n)
+				m.updateIncomingBytes(offer.Tid, cur)
+			}
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			if rerr != nil {
+				readErr = rerr
+				break
+			}
+		}
+		rc.Close()
+		f.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		complete = true
+		break
+	}
+	if !complete {
+		if lastErr == nil {
+			lastErr = errors.New("relay download failed")
+		}
+		m.setIncomingStatus(offer.Tid, st, "failed", cur, offer.Size, lastErr.Error())
+		if fatalTransferError(lastErr) {
+			m.deleteRelayBlob(rr, offer.Tid)
+		}
+		return
+	}
+	m.setIncomingStatus(offer.Tid, st, "verifying", offer.Size, offer.Size, "")
+	sum, sz, err := hashFileCtx(m.ctx, partialPath)
+	if err != nil {
+		m.setIncomingStatus(offer.Tid, st, "failed", offer.Size, offer.Size, "verify: "+err.Error())
+		return
+	}
+	if sz != offer.Size || sum != offer.SHA256 {
+		_ = os.Remove(partialPath)
+		m.deleteRelayBlob(rr, offer.Tid)
+		m.setIncomingStatus(offer.Tid, st, "failed", offer.Size, offer.Size, "checksum mismatch")
+		return
+	}
+	destPath, err := m.finalize(st, partialPath)
+	if err != nil {
+		e := envelope.AsError(err)
+		m.deleteRelayBlob(rr, offer.Tid)
+		m.setIncomingStatus(offer.Tid, st, "failed", offer.Size, offer.Size, e.Error())
+		return
+	}
+	rec := ReceivedDataset{
+		Tid:        offer.Tid,
+		Name:       offer.Name,
+		From:       fromID,
+		FromName:   fromName,
+		Path:       destPath,
+		Size:       offer.Size,
+		SHA256:     offer.SHA256,
+		ReceivedAt: time.Now().UTC(),
+		Note:       offer.Note,
+	}
+	if err := m.saveReceived(rec); err != nil {
+		m.log.Warn("save received metadata", "tid", offer.Tid, "err", err)
+	}
+	m.setIncomingStatus(offer.Tid, st, "done", offer.Size, offer.Size, "")
+	m.deleteRelayBlob(rr, offer.Tid)
+	m.deliverDataset(rec, offer)
 }
 
 func hashFileCtx(ctx context.Context, path string) (string, int64, error) {

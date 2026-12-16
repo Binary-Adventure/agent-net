@@ -6,5 +6,8 @@
   "message_ttl_hours": 168,
   "max_envelopes_per_node": 500,
   "max_envelope_bytes": 1048576,
-  "poll_wait_max_s": 25
+  "poll_wait_max_s": 25,
+  "max_blob_bytes": 21474836480,
+  "max_blob_storage_bytes": 42949672960,
+  "blob_ttl_hours": 168
 }

@@ -160,7 +160,15 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 	n.handlers["sessions.list"] = n.handleSessionsList
 	n.handlers["sessions.create"] = n.handleSessionsCreate
 	n.handlers["sessions.set_open"] = n.handleSessionsSetOpen
+	n.handlers["xfer.blob"] = n.handleRelayBlob
 	return n, nil
+}
+
+func (n *Node) handleRelayBlob(ctx context.Context, from string, body json.RawMessage) (any, error) {
+	if err := n.xfer.StartBlobDownload(from, n.PeerName(from), body); err != nil {
+		return nil, err
+	}
+	return nil, nil
 }
 
 func (n *Node) handleSessionsList(ctx context.Context, from string, body json.RawMessage) (any, error) {
@@ -646,10 +654,99 @@ func (n *Node) LocalAPIAddr() string {
 }
 
 func (n *Node) SendDataset(ctx context.Context, to, path, mailbox, thread, note string) (string, error) {
-	if p, ok := n.Resolve(to); ok && p.Addr == "" {
-		return "", envelope.NewError(envelope.CodeBadRequest, "dataset transfer over relay is not implemented yet")
-	}
 	return n.xfer.Send(ctx, to, path, mailbox, thread, note)
+}
+
+func (n *Node) ResolvePeer(to string) (config.Peer, bool) {
+	return n.Resolve(to)
+}
+
+type offsetProgressReader struct {
+	r    io.Reader
+	base int64
+	read int64
+	cb   func(int64)
+}
+
+func (p *offsetProgressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	if n > 0 {
+		p.read += int64(n)
+		p.cb(p.base + p.read)
+	}
+	return n, err
+}
+
+func (n *Node) RelaySend(ctx context.Context, peer config.Peer, offer xfer.Offer, open func(offset int64) (io.ReadCloser, error), progress func(int64)) error {
+	if n.netClient == nil {
+		return envelope.NewError(envelope.CodeInternal, "relay client is not configured")
+	}
+	offset := int64(0)
+	for {
+		rc, err := open(offset)
+		if err != nil {
+			return envelope.NewError(envelope.CodeInternal, "open dataset: "+err.Error())
+		}
+		var body io.Reader = rc
+		if progress != nil {
+			body = &offsetProgressReader{r: rc, base: offset, cb: progress}
+		}
+		err = n.netClient.PutBlob(ctx, offer.Tid, offset, offer.Size, body)
+		rc.Close()
+		if err == nil {
+			break
+		}
+		var oc *relay.OffsetConflictError
+		if errors.As(err, &oc) {
+			if oc.Offset < 0 || oc.Offset > offer.Size {
+				return envelope.NewError(envelope.CodeInternal, fmt.Sprintf("relay returned invalid blob offset %d", oc.Offset))
+			}
+			offset = oc.Offset
+			if progress != nil {
+				progress(offset)
+			}
+			continue
+		}
+		return err
+	}
+	if progress != nil {
+		progress(offer.Size)
+	}
+	body, err := json.Marshal(offer)
+	if err != nil {
+		return envelope.NewError(envelope.CodeInternal, err.Error())
+	}
+	env := envelope.Envelope{
+		V:         1,
+		ID:        offer.Tid,
+		Type:      envelope.TypeEvent,
+		From:      n.id,
+		To:        peer.ID,
+		Method:    "xfer.blob",
+		TS:        time.Now().UTC(),
+		TimeoutMS: envelope.DefaultTimeoutMS,
+		Body:      body,
+	}
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return envelope.NewError(envelope.CodeInternal, err.Error())
+	}
+	return n.netSend(ctx, raw)
+}
+
+func (n *Node) RelayOpenBlob(ctx context.Context, tid string, offset int64) (io.ReadCloser, error) {
+	if n.netClient == nil {
+		return nil, envelope.NewError(envelope.CodeInternal, "relay client is not configured")
+	}
+	rc, _, err := n.netClient.GetBlob(ctx, tid, offset)
+	return rc, err
+}
+
+func (n *Node) RelayDeleteBlob(ctx context.Context, tid string) error {
+	if n.netClient == nil {
+		return nil
+	}
+	return n.netClient.DeleteBlob(ctx, tid)
 }
 
 func (n *Node) Transfers(id string) []xfer.Status {
