@@ -31,6 +31,7 @@ jobs:
           cp "$(go env GOROOT)/LICENSE" dist/release/pkg/win/GO-LICENSE
           cp scripts/agentnet.bat dist/release/pkg/win/agentnet.bat
           cp scripts/agentnet-autostart.ps1 dist/release/pkg/win/agentnet-autostart.ps1
+          cp scripts/agentnet-autoupdate.ps1 dist/release/pkg/win/agentnet-autoupdate.ps1
           GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o dist/release/pkg/linux/agentnet ./cmd/agentnet
           cp LICENSE dist/release/pkg/linux/LICENSE
           cp "$(go env GOROOT)/LICENSE" dist/release/pkg/linux/GO-LICENSE

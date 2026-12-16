@@ -20,6 +20,7 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/mcp"
 	"github.com/Binary-Adventure/agent-net/internal/node"
 	"github.com/Binary-Adventure/agent-net/internal/relay"
+	"github.com/Binary-Adventure/agent-net/internal/update"
 )
 
 func cmdVersion() int {
@@ -50,6 +51,8 @@ func main() {
 		code = cmdRelay(os.Args[2:])
 	case "join":
 		code = cmdJoin(os.Args[2:])
+	case "update":
+		code = cmdUpdate(os.Args[2:])
 	case "send":
 		code = cmdSend(os.Args[2:])
 	case "wait":
@@ -62,7 +65,57 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|relay|join|send|wait> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|relay|join|update|send|wait> [flags]")
+}
+
+func cmdUpdate(args []string) int {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	check := fs.Bool("check", false, "only print current/latest version")
+	version := fs.String("version", "", "target release tag (default: latest GitHub release)")
+	repo := fs.String("repo", update.DefaultRepo, "GitHub repo owner/name")
+	force := fs.Bool("force", false, "reinstall even when already up to date")
+	restart := fs.Bool("restart", true, "restart the agentnet daemon task after update")
+	noRestart := fs.Bool("no-restart", false, "do not restart the daemon")
+	dir := fs.String("dir", "", "install directory (default: directory of this executable)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	installDir := *dir
+	if installDir == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "update: locate executable:", err)
+			return 1
+		}
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		installDir = filepath.Dir(exe)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	res, err := update.Update(ctx, update.Options{
+		Repo:           *repo,
+		CurrentVersion: envelope.Version,
+		Version:        *version,
+		InstallDir:     installDir,
+		CheckOnly:      *check,
+		Force:          *force,
+		Restart:        *restart && !*noRestart,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "update:", err)
+		return 1
+	}
+	if *check {
+		fmt.Printf("current=%s latest=%s update_available=%t\n", res.Current, res.Latest, res.UpdateAvailable)
+		return 0
+	}
+	fmt.Printf("%s: current=%s latest=%s\n", res.Message, res.Current, res.Latest)
+	if res.Updated {
+		fmt.Printf("exe: %s restarted=%t\n", res.ExePath, res.Restarted)
+	}
+	return 0
 }
 
 func deriveRelayURL(listen string) string {
@@ -292,6 +345,9 @@ func cmdJoin(args []string) int {
 	fmt.Printf("joined: name=%s id=%s\n", cfg.Name, ident.ID)
 	fmt.Printf("relay: %s id=%s nodes=%d\n", inv.RelayURL, inv.RelayID, len(nodes))
 	fmt.Printf("config: %s\n", path)
+	if cfg.OpencodeCmd == "" {
+		fmt.Fprintln(os.Stderr, "warning: opencode_cmd is empty; incoming agent-net messages will not wake an OpenCode session until opencode_cmd and workspace_dir are configured")
+	}
 	fmt.Printf("next: agentnet run -c %q\n", path)
 	return 0
 }

@@ -1,0 +1,551 @@
+package update
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const (
+	DefaultRepo    = "Binary-Adventure/agent-net"
+	DefaultAPIBase = "https://api.github.com"
+	maxDownload    = 256 << 20
+)
+
+type Asset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+}
+
+type Release struct {
+	TagName string  `json:"tag_name"`
+	Assets  []Asset `json:"assets"`
+}
+
+type Options struct {
+	Repo           string
+	CurrentVersion string
+	Version        string // optional target tag; empty = latest release
+	GOOS           string
+	GOARCH         string
+	InstallDir     string
+	CheckOnly      bool
+	Force          bool
+	Restart        bool
+	APIBaseURL     string
+	HTTPClient     *http.Client
+}
+
+type Result struct {
+	Current         string `json:"current"`
+	Latest          string `json:"latest"`
+	UpdateAvailable bool   `json:"update_available"`
+	Updated         bool   `json:"updated"`
+	InstallDir      string `json:"install_dir,omitempty"`
+	ExePath         string `json:"exe_path,omitempty"`
+	Restarted       bool   `json:"restarted"`
+	Message         string `json:"message"`
+}
+
+func exeName(goos string) string {
+	if goos == "windows" {
+		return "agentnet.exe"
+	}
+	return "agentnet"
+}
+
+func assetName(goos, goarch string) (string, error) {
+	if goarch != "amd64" {
+		return "", fmt.Errorf("unsupported architecture %s/%s (release has amd64 only)", goos, goarch)
+	}
+	switch goos {
+	case "windows":
+		return "agentnet-windows-amd64.zip", nil
+	case "linux":
+		return "agentnet-linux-amd64.tar.gz", nil
+	default:
+		return "", fmt.Errorf("unsupported OS %s (release has windows/linux)", goos)
+	}
+}
+
+func normalizeVersion(v string) string {
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	return v
+}
+
+func parseSemver(v string) ([3]int, bool) {
+	v = normalizeVersion(v)
+	if i := strings.IndexAny(v, "-+"); i >= 0 {
+		v = v[:i]
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return [3]int{}, false
+	}
+	var out [3]int
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return [3]int{}, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+// newer reports whether latest is newer than current. Unparseable current
+// versions (dev builds) are treated as older unless equal.
+func newer(current, latest string) bool {
+	if normalizeVersion(current) == normalizeVersion(latest) {
+		return false
+	}
+	cur, ok1 := parseSemver(current)
+	lat, ok2 := parseSemver(latest)
+	if !ok1 || !ok2 {
+		return true
+	}
+	for i := 0; i < 3; i++ {
+		if lat[i] != cur[i] {
+			return lat[i] > cur[i]
+		}
+	}
+	return false
+}
+
+func fetchRelease(ctx context.Context, client *http.Client, apiBase, repo, version string) (*Release, error) {
+	base := strings.TrimRight(apiBase, "/")
+	if base == "" {
+		base = DefaultAPIBase
+	}
+	endpoint := base + "/repos/" + repo + "/releases/latest"
+	if version != "" {
+		endpoint = base + "/repos/" + repo + "/releases/tags/" + url.PathEscape(version)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "agentnet-updater")
+	req.Header.Set("Accept", "application/vnd.github+json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch release: %w", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read release response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(string(data))
+		if len(msg) > 300 {
+			msg = msg[:300]
+		}
+		return nil, fmt.Errorf("release lookup HTTP %d: %s", resp.StatusCode, msg)
+	}
+	var rel Release
+	if err := json.Unmarshal(data, &rel); err != nil {
+		return nil, fmt.Errorf("parse release JSON: %w", err)
+	}
+	if rel.TagName == "" {
+		return nil, errors.New("release response has no tag_name")
+	}
+	return &rel, nil
+}
+
+func assetURL(rel *Release, name, repo string) string {
+	for _, a := range rel.Assets {
+		if a.Name == name && a.BrowserDownloadURL != "" {
+			return a.BrowserDownloadURL
+		}
+	}
+	return "https://github.com/" + repo + "/releases/download/" + url.PathEscape(rel.TagName) + "/" + name
+}
+
+func download(ctx context.Context, client *http.Client, url, path string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "agentnet-updater")
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("download %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("download %s: HTTP %d %s", url, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	n, err := io.Copy(f, io.LimitReader(resp.Body, maxDownload+1))
+	if err != nil {
+		return err
+	}
+	if n > maxDownload {
+		return fmt.Errorf("download %s exceeds %d bytes limit", url, maxDownload)
+	}
+	return f.Close()
+}
+
+func verifySHA256(filePath, sumsPath, assetName string) error {
+	sums, err := os.ReadFile(sumsPath)
+	if err != nil {
+		return err
+	}
+	expected := ""
+	for _, line := range strings.Split(string(sums), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == assetName {
+			expected = strings.ToLower(fields[0])
+			break
+		}
+	}
+	if expected == "" {
+		return fmt.Errorf("SHA256SUMS has no entry for %s", assetName)
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return err
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	if actual != expected {
+		return fmt.Errorf("sha256 mismatch for %s: expected %s, got %s", assetName, expected, actual)
+	}
+	return nil
+}
+
+func safeExtractName(name string) (string, error) {
+	if name == "" || strings.ContainsAny(name, "\\\x00") || strings.Contains(name, ":") {
+		return "", fmt.Errorf("unsafe archive entry %q", name)
+	}
+	clean := filepath.Clean(filepath.FromSlash(name))
+	if filepath.IsAbs(clean) || clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) || !filepath.IsLocal(clean) {
+		return "", fmt.Errorf("unsafe archive entry %q", name)
+	}
+	return clean, nil
+}
+
+func extractArchive(archivePath, destDir, asset string) error {
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		return err
+	}
+	switch {
+	case strings.HasSuffix(asset, ".zip"):
+		zr, err := zip.OpenReader(archivePath)
+		if err != nil {
+			return fmt.Errorf("open zip: %w", err)
+		}
+		defer zr.Close()
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() {
+				continue
+			}
+			clean, err := safeExtractName(f.Name)
+			if err != nil {
+				return err
+			}
+			if err := extractZipFile(f, filepath.Join(destDir, clean)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case strings.HasSuffix(asset, ".tar.gz"):
+		f, err := os.Open(archivePath)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return fmt.Errorf("open gzip: %w", err)
+		}
+		defer gz.Close()
+		tr := tar.NewReader(gz)
+		for {
+			hdr, err := tr.Next()
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("read tar: %w", err)
+			}
+			if hdr.Typeflag == tar.TypeDir {
+				continue
+			}
+			if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+				return fmt.Errorf("unsupported tar entry %q", hdr.Name)
+			}
+			clean, err := safeExtractName(hdr.Name)
+			if err != nil {
+				return err
+			}
+			target := filepath.Join(destDir, clean)
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			w, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(w, io.LimitReader(tr, maxDownload))
+			closeErr := w.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+		}
+	default:
+		return fmt.Errorf("unsupported archive type: %s", asset)
+	}
+}
+
+func extractZipFile(f *zip.File, target string) error {
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	w, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(w, io.LimitReader(rc, maxDownload))
+	closeErr := w.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
+
+func atomicWrite(target string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, filepath.Base(target)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(name)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(name)
+		return err
+	}
+	_ = os.Chmod(name, mode)
+	_ = os.Remove(target)
+	if err := os.Rename(name, target); err != nil {
+		os.Remove(name)
+		return err
+	}
+	return nil
+}
+
+func replaceInstalledFiles(extractDir, installDir, exeName string) error {
+	if err := os.MkdirAll(installDir, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(extractDir)
+	if err != nil {
+		return err
+	}
+	foundExe := false
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		src := filepath.Join(extractDir, ent.Name())
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(installDir, ent.Name())
+		if ent.Name() == exeName {
+			foundExe = true
+			tmp, err := os.CreateTemp(installDir, exeName+".new-*")
+			if err != nil {
+				return err
+			}
+			tmpName := tmp.Name()
+			if _, err := tmp.Write(data); err != nil {
+				tmp.Close()
+				os.Remove(tmpName)
+				return err
+			}
+			if err := tmp.Close(); err != nil {
+				os.Remove(tmpName)
+				return err
+			}
+			_ = os.Chmod(tmpName, 0o755)
+			oldPath := ""
+			if _, statErr := os.Stat(target); statErr == nil {
+				stamp := time.Now().UTC().Format("20060102-150405")
+				oldPath = target + ".old-" + stamp
+				if err := os.Rename(target, oldPath); err != nil {
+					os.Remove(tmpName)
+					return fmt.Errorf("replace running %s: %w", exeName, err)
+				}
+			}
+			if err := os.Rename(tmpName, target); err != nil {
+				if oldPath != "" {
+					_ = os.Rename(oldPath, target)
+				}
+				os.Remove(tmpName)
+				return err
+			}
+			if matches, _ := filepath.Glob(target + ".old-*"); len(matches) > 0 {
+				for _, old := range matches {
+					_ = os.Remove(old) // may stay locked by a running MCP proxy
+				}
+			}
+			continue
+		}
+		mode := os.FileMode(0o644)
+		if strings.HasSuffix(strings.ToLower(ent.Name()), ".bat") || strings.HasSuffix(strings.ToLower(ent.Name()), ".ps1") {
+			mode = 0o755
+		}
+		if err := atomicWrite(target, data, mode); err != nil {
+			return err
+		}
+	}
+	if !foundExe {
+		return fmt.Errorf("archive does not contain %s", exeName)
+	}
+	return nil
+}
+
+func restartDaemon() (bool, error) {
+	if runtime.GOOS != "windows" {
+		return false, nil
+	}
+	ps := fmt.Sprintf(`$me=%d; Get-CimInstance Win32_Process -Filter "Name='agentnet.exe'" | Where-Object { $_.ProcessId -ne $me -and $_.CommandLine -match ' run ' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`, os.Getpid())
+	_ = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps).Run()
+	time.Sleep(500 * time.Millisecond)
+	if err := exec.Command("schtasks", "/Query", "/TN", "agentnet").Run(); err != nil {
+		return false, nil
+	}
+	if err := exec.Command("schtasks", "/Run", "/TN", "agentnet").Run(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Update checks GitHub Releases and optionally replaces an installed binary.
+func Update(ctx context.Context, opts Options) (Result, error) {
+	repo := opts.Repo
+	if repo == "" {
+		repo = DefaultRepo
+	}
+	goos := opts.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := opts.GOARCH
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	if opts.HTTPClient == nil {
+		opts.HTTPClient = &http.Client{Timeout: 10 * time.Minute}
+	}
+	rel, err := fetchRelease(ctx, opts.HTTPClient, opts.APIBaseURL, repo, opts.Version)
+	if err != nil {
+		return Result{}, err
+	}
+	latest := rel.TagName
+	res := Result{Current: opts.CurrentVersion, Latest: latest}
+	available := opts.Force || newer(opts.CurrentVersion, latest)
+	res.UpdateAvailable = available
+	if !available {
+		res.Message = "already up to date"
+		return res, nil
+	}
+	if opts.CheckOnly {
+		res.Message = "update available"
+		return res, nil
+	}
+	asset, err := assetName(goos, goarch)
+	if err != nil {
+		return res, err
+	}
+	if opts.InstallDir == "" {
+		return res, errors.New("install directory is required")
+	}
+	tmpDir, err := os.MkdirTemp("", "agentnet-update-*")
+	if err != nil {
+		return res, err
+	}
+	defer os.RemoveAll(tmpDir)
+	archivePath := filepath.Join(tmpDir, asset)
+	sumsPath := filepath.Join(tmpDir, "SHA256SUMS")
+	if err := download(ctx, opts.HTTPClient, assetURL(rel, "SHA256SUMS", repo), sumsPath); err != nil {
+		return res, err
+	}
+	if err := download(ctx, opts.HTTPClient, assetURL(rel, asset, repo), archivePath); err != nil {
+		return res, err
+	}
+	if err := verifySHA256(archivePath, sumsPath, asset); err != nil {
+		return res, err
+	}
+	extractDir := filepath.Join(tmpDir, "extract")
+	if err := extractArchive(archivePath, extractDir, asset); err != nil {
+		return res, err
+	}
+	name := exeName(goos)
+	if err := replaceInstalledFiles(extractDir, opts.InstallDir, name); err != nil {
+		return res, err
+	}
+	res.Updated = true
+	res.InstallDir = opts.InstallDir
+	res.ExePath = filepath.Join(opts.InstallDir, name)
+	if opts.Restart {
+		if goos == runtime.GOOS {
+			restarted, err := restartDaemon()
+			if err != nil {
+				res.Message = "updated, but daemon restart failed: " + err.Error()
+			} else if restarted {
+				res.Restarted = true
+				res.Message = "updated and daemon restarted"
+			} else {
+				res.Message = "updated; restart the daemon manually"
+			}
+		} else {
+			res.Message = "updated; restart the daemon manually"
+		}
+	} else {
+		res.Message = "updated; restart the daemon manually"
+	}
+	return res, nil
+}
