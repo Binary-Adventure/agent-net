@@ -57,7 +57,7 @@ try {
     }
     $ver = & $exe version 2>$null
     Write-Host "installed $ver to $InstallDir"
-    Write-Host "open a new terminal to pick up PATH; next: agentnet info -c <config.json>"
+    Write-Host "open a new terminal to pick up PATH; next: agentnet join <invite> (creates config) or agentnet info -c <config.json>"
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
 }

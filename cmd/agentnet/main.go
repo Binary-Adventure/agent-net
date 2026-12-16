@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -47,6 +48,8 @@ func main() {
 		code = cmdMCP(os.Args[2:])
 	case "relay":
 		code = cmdRelay(os.Args[2:])
+	case "join":
+		code = cmdJoin(os.Args[2:])
 	case "send":
 		code = cmdSend(os.Args[2:])
 	case "wait":
@@ -59,13 +62,36 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|relay|send|wait> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|relay|join|send|wait> [flags]")
+}
+
+func deriveRelayURL(listen string) string {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "https://" + listen
+	}
+	if ip := net.ParseIP(host); host != "" && (ip == nil || !ip.IsUnspecified()) {
+		return "https://" + net.JoinHostPort(host, port)
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err == nil {
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok {
+				if ip4 := ipn.IP.To4(); ip4 != nil && !ip4.IsLoopback() {
+					return "https://" + net.JoinHostPort(ip4.String(), port)
+				}
+			}
+		}
+	}
+	return "https://" + net.JoinHostPort("127.0.0.1", port)
 }
 
 func cmdRelay(args []string) int {
 	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
 	cfgPath := fs.String("c", "", "relay config file")
 	printID := fs.Bool("print-id", false, "initialize identity if needed, print relay id and exit")
+	printInvite := fs.Bool("invite", false, "print an invite code for nodes and exit")
+	inviteURL := fs.String("url", "", "relay public URL for -invite (overrides config public_url)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -89,6 +115,23 @@ func cmdRelay(args []string) int {
 		srv.Close()
 		return 0
 	}
+	if *printInvite {
+		relayURL := *inviteURL
+		if relayURL == "" {
+			relayURL = cfg.PublicURL
+		}
+		if relayURL == "" {
+			relayURL = deriveRelayURL(cfg.Listen)
+		}
+		code, err := relay.EncodeInvite(relay.Invite{V: 1, RelayURL: relayURL, RelayID: srv.ID(), NetworkToken: cfg.NetworkToken})
+		srv.Close()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "relay invite:", err)
+			return 1
+		}
+		fmt.Println(code)
+		return 0
+	}
 	fmt.Printf("relay_id: %s\n", srv.ID())
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -99,6 +142,157 @@ func cmdRelay(args []string) int {
 	logger.Info("agentnet relay running", "id", srv.ID(), "listen", srv.Addr(), "ttl_hours", cfg.MessageTTLHours, "max_envelopes", cfg.MaxEnvelopesPerNode, "max_bytes", cfg.MaxEnvelopeBytes)
 	<-ctx.Done()
 	srv.Close()
+	return 0
+}
+
+func defaultConfigPath() string {
+	if runtime.GOOS == "windows" {
+		if la := os.Getenv("LOCALAPPDATA"); la != "" {
+			return filepath.Join(la, "agentnet", "config.json")
+		}
+	}
+	if dir, err := os.UserConfigDir(); err == nil {
+		return filepath.Join(dir, "agentnet", "config.json")
+	}
+	return "config.json"
+}
+
+func sanitizeNodeName(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+			return r
+		default:
+			return '-'
+		}
+	}, s)
+	s = strings.Trim(s, "-")
+	if s == "" {
+		return "node"
+	}
+	if len(s) > 32 {
+		s = s[:32]
+	}
+	return s
+}
+
+func cmdJoin(args []string) int {
+	fs := flag.NewFlagSet("join", flag.ContinueOnError)
+	cfgPath := fs.String("c", "", "config file (default: per-user agentnet config path)")
+	name := fs.String("name", "", "node name for a new config (default: hostname)")
+	listen := fs.String("listen", "127.0.0.1:7420", "listen address for a new config")
+	dataDir := fs.String("data-dir", "", "data dir for a new config")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "join: usage: agentnet join [-c config.json] [-name name] <invite>")
+		return 2
+	}
+	inv, err := relay.ParseInvite(fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "join:", err)
+		return 1
+	}
+	path := *cfgPath
+	if path == "" {
+		path = defaultConfigPath()
+	}
+	var cfg *config.Config
+	if _, statErr := os.Stat(path); statErr == nil {
+		cfg, err = config.Load(path)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "config:", err)
+			return 1
+		}
+		if *name != "" {
+			cfg.Name = sanitizeNodeName(*name)
+			if cfg.Name != *name {
+				fmt.Fprintf(os.Stderr, "join: using sanitized node name %q\n", cfg.Name)
+			}
+		}
+	} else if os.IsNotExist(statErr) {
+		n := *name
+		if n == "" {
+			if h, herr := os.Hostname(); herr == nil {
+				n = h
+			}
+		}
+		n = sanitizeNodeName(n)
+		dir := filepath.Dir(path)
+		dd := *dataDir
+		if dd == "" {
+			dd = filepath.Join(dir, "data")
+		}
+		cfg = &config.Config{
+			Name:     n,
+			Listen:   *listen,
+			LocalAPI: "127.0.0.1:7422",
+			DataDir:  dd,
+			WaitMaxS: 120,
+			Peers:    []config.Peer{},
+		}
+	} else {
+		fmt.Fprintln(os.Stderr, "config:", statErr)
+		return 1
+	}
+	cfg.Network = &config.NetworkConfig{
+		RelayURL:     inv.RelayURL,
+		RelayID:      inv.RelayID,
+		NetworkToken: inv.NetworkToken,
+		PollWaitS:    25,
+	}
+	config.ApplyDefaults(cfg)
+	if err := cfg.Validate(); err != nil {
+		fmt.Fprintln(os.Stderr, "config:", err)
+		return 1
+	}
+	ident, err := identity.Load(cfg.DataDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "identity:", err)
+		return 1
+	}
+	if ident == nil {
+		ident, err = identity.Init(cfg.DataDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "identity init:", err)
+			return 1
+		}
+	}
+	client, err := relay.NewClient(cfg.Network, ident.ID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "join:", err)
+		return 1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	info, err := client.Info(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "join: relay unreachable or wrong relay_id:", err)
+		return 1
+	}
+	if info.RelayID != inv.RelayID {
+		fmt.Fprintf(os.Stderr, "join: relay id mismatch: got %s, want %s\n", info.RelayID, inv.RelayID)
+		return 1
+	}
+	nodes, err := client.Join(ctx, cfg.Name)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "join: relay rejected join:", err)
+		return 1
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, "join: create config dir:", err)
+		return 1
+	}
+	if err := config.Save(path, cfg); err != nil {
+		fmt.Fprintln(os.Stderr, "join: save config:", err)
+		return 1
+	}
+	fmt.Printf("joined: name=%s id=%s\n", cfg.Name, ident.ID)
+	fmt.Printf("relay: %s id=%s nodes=%d\n", inv.RelayURL, inv.RelayID, len(nodes))
+	fmt.Printf("config: %s\n", path)
+	fmt.Printf("next: agentnet run -c %q\n", path)
 	return 0
 }
 

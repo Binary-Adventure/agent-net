@@ -50,6 +50,7 @@ install -m 0755 "$tmp/agentnet" "$INSTALL_DIR/agentnet"
 [ -f "$tmp/LICENSE" ] && install -m 0644 "$tmp/LICENSE" "$INSTALL_DIR/LICENSE.agentnet"
 [ -f "$tmp/GO-LICENSE" ] && install -m 0644 "$tmp/GO-LICENSE" "$INSTALL_DIR/GO-LICENSE"
 echo "installed $("$INSTALL_DIR/agentnet" version) to $INSTALL_DIR"
+echo "next: agentnet join <invite> (creates a network config)"
 case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
     *) echo "add $INSTALL_DIR to PATH to run agentnet from anywhere" ;;

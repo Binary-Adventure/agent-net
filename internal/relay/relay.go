@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -40,6 +41,7 @@ type Config struct {
 	DataDir             string `json:"data_dir"`
 	IdentityDir         string `json:"identity_dir,omitempty"`
 	NetworkToken        string `json:"network_token"`
+	PublicURL           string `json:"public_url,omitempty"`
 	MessageTTLHours     int    `json:"message_ttl_hours,omitempty"`
 	MaxEnvelopesPerNode int    `json:"max_envelopes_per_node,omitempty"`
 	MaxEnvelopeBytes    int    `json:"max_envelope_bytes,omitempty"`
@@ -107,6 +109,12 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.NetworkToken) == "" {
 		return errors.New("relay config: network_token is required")
+	}
+	if c.PublicURL != "" {
+		u, err := url.Parse(c.PublicURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return errors.New("relay config: public_url must be an https:// URL")
+		}
 	}
 	if c.MessageTTLHours <= 0 || c.MaxEnvelopesPerNode <= 0 || c.MaxEnvelopeBytes <= 0 || c.PollWaitMaxS <= 0 ||
 		c.MaxBlobBytes <= 0 || c.MaxBlobStorageBytes <= 0 || c.BlobTTLHours <= 0 {

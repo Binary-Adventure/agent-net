@@ -237,6 +237,42 @@ func TestRelayAuthLimitsAndTTL(t *testing.T) {
 	}
 }
 
+func TestInviteEncodeParse(t *testing.T) {
+	inv := Invite{V: 1, RelayURL: "https://192.0.2.10:8443", RelayID: nodeA, NetworkToken: "secret-token", Name: "friends"}
+	code, err := EncodeInvite(inv)
+	if err != nil {
+		t.Fatalf("EncodeInvite: %v", err)
+	}
+	if !strings.HasPrefix(code, "agentnet://join/") {
+		t.Fatalf("invite code prefix = %q", code)
+	}
+	got, err := ParseInvite(code)
+	if err != nil {
+		t.Fatalf("ParseInvite: %v", err)
+	}
+	if got != inv {
+		t.Fatalf("parsed invite = %+v, want %+v", got, inv)
+	}
+	if _, err := ParseInvite("invite:" + code); err != nil {
+		t.Fatalf("ParseInvite prefixed: %v", err)
+	}
+	for _, bad := range []string{"", "garbage", "agentnet://join/!!!", "agentnet://join/eyJ2IjoyfQ"} {
+		if _, err := ParseInvite(bad); err == nil {
+			t.Errorf("ParseInvite(%q) succeeded, want error", bad)
+		}
+	}
+	badInv := inv
+	badInv.NetworkToken = ""
+	if _, err := EncodeInvite(badInv); err == nil {
+		t.Fatalf("EncodeInvite accepted empty token")
+	}
+	badInv = inv
+	badInv.RelayURL = "http://relay:8443"
+	if _, err := EncodeInvite(badInv); err == nil {
+		t.Fatalf("EncodeInvite accepted http relay url")
+	}
+}
+
 func TestBlobUploadResumeDownloadQuotaCleanup(t *testing.T) {
 	srv := newTestServer(t, func(c *Config) {
 		c.MaxBlobBytes = 100
