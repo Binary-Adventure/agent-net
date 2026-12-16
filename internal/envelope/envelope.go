@@ -12,12 +12,14 @@ import (
 )
 
 const (
-	Version          = "0.1.0-dev"
 	Proto            = 1
 	MaxSize          = 1 << 20
 	DefaultTimeoutMS = 30000
 	MaxTimeoutMS     = 60000
 )
+
+// Version is overridden at release build time with -ldflags -X.
+var Version = "0.1.0-dev"
 
 type Type string
 

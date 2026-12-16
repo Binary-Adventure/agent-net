@@ -4,6 +4,8 @@ agent-net connects OpenCode agents in two LAN workspaces peer to peer: a stdlib-
 
 [![ci](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml/badge.svg)](https://github.com/Binary-Adventure/agent-net/actions/workflows/ci.yml) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![go 1.22](https://img.shields.io/badge/go-1.22-00ADD8.svg)](go.mod)
 
+[English](README.md) · [Русский](README.ru.md)
+
 ## Why this exists
 
 I run OpenCode agents in two workspaces on two Windows machines on my LAN and needed them to send each other messages and datasets without a broker, a shared server or a port opened to the internet. Day to day I send a dataset or a command from one agent to the other and read the reply in the same thread; a chat relay or a shared folder gives neither a durable inbox with leases, checksum-verified transfers that resume, nor a wake call into the right OpenCode session.
@@ -18,8 +20,10 @@ Working:
 - Resumable dataset transfer of one file or a directory packed as a deterministic tar, restricted to `share_roots`, verified by SHA-256, extracted safely, 20 GiB default cap, 2 concurrent transfers per direction.
 - Stdio MCP server `agentnet mcp -c config.json` with 11 tools; OpenCode launches it per session.
 - Session registry `sessions.json` with open and closed sessions, adoption of an existing OpenCode session by id or title, auto-creation of a free DeepSeek V4.1 Flash session, and wake through `opencode api`.
-- CLI `init | info | trust | run | mcp | send | wait`.
+- CLI `version | init | info | trust | run | mcp | send | wait`; `agentnet version` prints `agentnet <version> <os>/<arch>`.
 - Tests under `go test -race ./...`; `.github/workflows/ci.yml` runs `go vet ./...` and `go test -race ./...` on Ubuntu with Go 1.22.
+- Release builds: `.github/workflows/release.yml` runs `go vet ./...` and `go test -race ./...` on a `v*` tag, cross-builds stripped `windows/amd64` (`agentnet-windows-amd64.zip`: `agentnet.exe`, `agentnet.bat`, `agentnet-autostart.ps1`, `LICENSE`, `GO-LICENSE`) and `linux/amd64` (`agentnet-linux-amd64.tar.gz`: `agentnet`, `LICENSE`, `GO-LICENSE`), writes `SHA256SUMS` and creates a GitHub Release with `gh`.
+- Installers: `scripts/install.ps1` and `scripts/install.sh` download the latest release asset with `SHA256SUMS`, verify SHA-256 and install the binary (`%LOCALAPPDATA%\agentnet` plus the user PATH on Windows, `~/.local/bin` on Linux).
 
 Not built:
 
@@ -31,9 +35,25 @@ Not built:
 
 ## Quick start
 
-Requirements: Go 1.22 or newer (`go.mod`), two machines on the same LAN subnet, the TCP port set in `listen` reachable on each (example `:7420`; open it in the firewall) and TCP `127.0.0.1:7422` free for the local API. The batch and PowerShell helpers in `scripts/` target Windows; CI runs the tests on Ubuntu. OpenCode CLI with `opencode api` is needed only for the session wake bridge (`opencode_cmd`); without it, messages wait in the inbox until an agent calls `inbox_wait`. No external service, database or third-party Go dependency is used.
+Requirements: Go 1.22 or newer (`go.mod`) for a source build; prebuilt binaries for `windows/amd64` and `linux/amd64` come from GitHub Releases, and the one-line installers download them from GitHub (network access to GitHub needed). Two machines on the same LAN subnet, the TCP port set in `listen` reachable on each (example `:7420`; open it in the firewall) and TCP `127.0.0.1:7422` free for the local API. The batch and PowerShell helpers in `scripts/` target Windows; CI runs the tests on Ubuntu. OpenCode CLI with `opencode api` is needed only for the session wake bridge (`opencode_cmd`); without it, messages wait in the inbox until an agent calls `inbox_wait`. No external service, database or third-party Go dependency is used.
 
-Commands below are Windows cmd; on another OS replace `copy` with `cp` and drop `.exe`.
+Install a release with one command:
+
+```powershell
+# Windows: download the latest release zip and SHA256SUMS, verify SHA-256, install to %LOCALAPPDATA%\agentnet and add it to the user PATH
+irm https://raw.githubusercontent.com/Binary-Adventure/agent-net/main/scripts/install.ps1 | iex
+```
+
+```sh
+# Linux x86_64: download the latest linux-amd64 release and SHA256SUMS, verify SHA-256, install to ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/Binary-Adventure/agent-net/main/scripts/install.sh | sh
+```
+
+Windows installer parameters: `-Version vX.Y.Z` selects a release tag, `-InstallDir DIR` changes the target directory, `-AssetPath` with `-SumsPath` installs from local files, `-NoPath` skips the user PATH update. Linux installer parameters: `--version=vX.Y.Z` and `--dir=DIR`; it accepts linux x86_64 only and prints a PATH hint when `~/.local/bin` is not on PATH.
+
+After installing, open a new terminal so the PATH change takes effect, then run the config, init, trust and run steps below, skipping the build line.
+
+Or build from source and run (Windows cmd; on another OS replace `copy` with `cp` and drop `.exe`):
 
 ```bat
 rem copy the example config and set name, listen, data_dir, incoming_dir, share_roots and peers

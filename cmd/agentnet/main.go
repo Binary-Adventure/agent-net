@@ -8,15 +8,22 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/Binary-Adventure/agent-net/internal/config"
+	"github.com/Binary-Adventure/agent-net/internal/envelope"
 	"github.com/Binary-Adventure/agent-net/internal/identity"
 	"github.com/Binary-Adventure/agent-net/internal/localapi"
 	"github.com/Binary-Adventure/agent-net/internal/mcp"
 	"github.com/Binary-Adventure/agent-net/internal/node"
 )
+
+func cmdVersion() int {
+	fmt.Printf("agentnet %s %s/%s\n", envelope.Version, runtime.GOOS, runtime.GOARCH)
+	return 0
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -25,6 +32,8 @@ func main() {
 	}
 	var code int
 	switch os.Args[1] {
+	case "version":
+		code = cmdVersion()
 	case "init":
 		code = cmdInit(os.Args[2:])
 	case "info":
@@ -47,7 +56,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentnet <init|info|trust|run|mcp|send|wait> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|send|wait> [flags]")
 }
 
 func cmdMCP(args []string) int {

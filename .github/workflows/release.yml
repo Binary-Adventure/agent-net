@@ -1,0 +1,50 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Build release assets
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release/pkg/win dist/release/pkg/linux
+          LDFLAGS="-s -w -X github.com/Binary-Adventure/agent-net/internal/envelope.Version=${VERSION}"
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o dist/release/pkg/win/agentnet.exe ./cmd/agentnet
+          cp LICENSE dist/release/pkg/win/LICENSE
+          cp "$(go env GOROOT)/LICENSE" dist/release/pkg/win/GO-LICENSE
+          cp scripts/agentnet.bat dist/release/pkg/win/agentnet.bat
+          cp scripts/agentnet-autostart.ps1 dist/release/pkg/win/agentnet-autostart.ps1
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" -o dist/release/pkg/linux/agentnet ./cmd/agentnet
+          cp LICENSE dist/release/pkg/linux/LICENSE
+          cp "$(go env GOROOT)/LICENSE" dist/release/pkg/linux/GO-LICENSE
+          (cd dist/release/pkg/win && zip -r ../../agentnet-windows-amd64.zip .)
+          tar -C dist/release/pkg/linux -czf dist/release/agentnet-linux-amd64.tar.gz .
+          (cd dist/release && sha256sum agentnet-windows-amd64.zip agentnet-linux-amd64.tar.gz > SHA256SUMS)
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "${{ github.ref_name }}" \
+            dist/release/agentnet-windows-amd64.zip \
+            dist/release/agentnet-linux-amd64.tar.gz \
+            dist/release/SHA256SUMS \
+            --title "${{ github.ref_name }}" \
+            --generate-notes
