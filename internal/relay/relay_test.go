@@ -145,6 +145,9 @@ func TestJoinSendPollAckBroadcast(t *testing.T) {
 	if got["id"] != envID || got["from"] != nodeA || got["to"] != nodeB || got["method"] != "agent.msg" {
 		t.Fatalf("polled envelope = %v", got)
 	}
+	if nodes, ok := out["nodes"].([]any); !ok || len(nodes) != 2 {
+		t.Fatalf("poll B nodes = %v", out["nodes"])
+	}
 	// Unacked message is redelivered.
 	if status, out := doReq(t, c, "GET", base+"/v1/relay/poll?node="+nodeB+"&wait=0", "test-token", "", nil); status != 200 || len(out["messages"].([]any)) != 1 {
 		t.Fatalf("poll B before ack = %d %v", status, out)

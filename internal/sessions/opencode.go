@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -30,16 +31,20 @@ type OpenCodeSession struct {
 
 type Runner interface {
 	Create(ctx context.Context, name, model, workspaceDir string) (CreatedSession, error)
-	Prompt(ctx context.Context, sessionID, text string) error
+	Shell(ctx context.Context, sessionID, command string) error
+	Synthetic(ctx context.Context, sessionID, text, description string) error
 	List(ctx context.Context) ([]OpenCodeSession, error)
 }
 
 type cliRunner struct {
 	cmd string
+	hc  *http.Client
 }
 
 func newCLIRunner(cmd string) *cliRunner {
-	return &cliRunner{cmd: strings.TrimSpace(cmd)}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	return &cliRunner{cmd: strings.TrimSpace(cmd), hc: &http.Client{Transport: tr}}
 }
 
 // resolveExecutable turns the configured opencode.cmd path into the real
@@ -83,6 +88,13 @@ func extractJSONObject(data []byte) json.RawMessage {
 }
 
 func (r *cliRunner) runAPI(ctx context.Context, method, path string, body any) ([]byte, error) {
+	if out, err, ok := r.tryServiceAPI(ctx, method, path, body); ok {
+		return out, err
+	}
+	return r.runAPICLI(ctx, method, path, body)
+}
+
+func (r *cliRunner) runAPICLI(ctx context.Context, method, path string, body any) ([]byte, error) {
 	exe, err := resolveExecutable(r.cmd)
 	if err != nil {
 		return nil, err
@@ -160,12 +172,35 @@ func (r *cliRunner) Create(ctx context.Context, name, model, workspaceDir string
 	return created, nil
 }
 
-func (r *cliRunner) Prompt(ctx context.Context, sessionID, text string) error {
+// Shell runs a command in the session's shell tab. OpenCode blocks until the
+// command exits and turns its output into a background-result notice for the
+// model, so the wake text arrives without adding a user chat message.
+func (r *cliRunner) Shell(ctx context.Context, sessionID, command string) error {
 	if strings.TrimSpace(sessionID) == "" {
 		return errors.New("empty session id")
 	}
-	path := "/api/session/" + url.PathEscape(sessionID) + "/prompt"
-	req := map[string]any{"text": text, "delivery": "queue"}
+	if strings.TrimSpace(command) == "" {
+		return errors.New("empty shell command")
+	}
+	path := "/api/session/" + url.PathEscape(sessionID) + "/shell"
+	req := map[string]any{"command": command}
+	_, err := r.runAPI(ctx, "post", path, req)
+	return err
+}
+
+// Synthetic wakes the agent with a notice the model reads as input without a
+// visible user chat message.
+func (r *cliRunner) Synthetic(ctx context.Context, sessionID, text, description string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return errors.New("empty session id")
+	}
+	path := "/api/session/" + url.PathEscape(sessionID) + "/synthetic"
+	req := map[string]any{
+		"text":        text,
+		"description": description,
+		"delivery":    "queue",
+		"resume":      true,
+	}
 	_, err := r.runAPI(ctx, "post", path, req)
 	return err
 }

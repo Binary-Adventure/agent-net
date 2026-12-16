@@ -3,6 +3,7 @@ package relay
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,8 @@ func NewClient(cfg *config.NetworkConfig, nodeID string) (*Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
 	tr.TLSClientConfig = PinnedTLSConfig(cfg.RelayID)
+	tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+	tr.MaxIdleConnsPerHost = 8
 	return &Client{
 		baseURL: strings.TrimRight(cfg.RelayURL, "/"),
 		relayID: cfg.RelayID,
@@ -180,7 +183,7 @@ func (c *Client) Send(ctx context.Context, env json.RawMessage) (queued int, dup
 	return out.Queued, out.Duplicate, nil
 }
 
-func (c *Client) Poll(ctx context.Context, waitS int) ([]json.RawMessage, error) {
+func (c *Client) Poll(ctx context.Context, waitS int) ([]json.RawMessage, []NodeView, error) {
 	wctx := ctx
 	cancel := func() {}
 	if waitS >= 0 {
@@ -190,14 +193,15 @@ func (c *Client) Poll(ctx context.Context, waitS int) ([]json.RawMessage, error)
 	path := "/v1/relay/poll?node=" + url.QueryEscape(c.nodeID) + "&wait=" + fmt.Sprint(waitS)
 	var out struct {
 		Messages []json.RawMessage `json:"messages"`
+		Nodes    []NodeView        `json:"nodes"`
 	}
 	if err := c.do(wctx, http.MethodGet, path, nil, &out); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if out.Messages == nil {
 		out.Messages = []json.RawMessage{}
 	}
-	return out.Messages, nil
+	return out.Messages, out.Nodes, nil
 }
 
 func (c *Client) Ack(ctx context.Context, ids []string) (int, error) {

@@ -766,12 +766,12 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if len(msgs) > 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"messages": msgs})
+			s.writePoll(w, msgs)
 			return
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			writeJSON(w, http.StatusOK, map[string]any{"messages": []json.RawMessage{}})
+			s.writePoll(w, nil)
 			return
 		}
 		timer := time.NewTimer(remaining)
@@ -784,12 +784,21 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-timer.C:
 			timer.Stop()
-			writeJSON(w, http.StatusOK, map[string]any{"messages": []json.RawMessage{}})
+			s.writePoll(w, nil)
 			return
 		case <-ch:
 			timer.Stop()
 		}
 	}
+}
+
+// writePoll includes the node list so clients do not need a second round trip
+// after every poll.
+func (s *Server) writePoll(w http.ResponseWriter, msgs []json.RawMessage) {
+	if msgs == nil {
+		msgs = []json.RawMessage{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "nodes": s.nodeViews()})
 }
 
 func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {

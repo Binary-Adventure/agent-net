@@ -98,6 +98,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = nil
+	tr.MaxIdleConnsPerHost = 8
 	n := &Node{
 		cfg:      &cp,
 		inbox:    inbox.New(filepath.Join(cp.DataDir, "inbox")),
@@ -119,7 +120,10 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 			trusted[p.ID] = struct{}{}
 			ctr := http.DefaultTransport.(*http.Transport).Clone()
 			ctr.Proxy = nil
-			ctr.TLSClientConfig = identity.ClientTLS(ident, p.ID)
+			tlsCfg := identity.ClientTLS(ident, p.ID)
+			tlsCfg.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+			ctr.TLSClientConfig = tlsCfg
+			ctr.MaxIdleConnsPerHost = 8
 			n.clients[p.ID] = &http.Client{Transport: ctr}
 		}
 		n.tlsServer = identity.ServerTLS(ident, trusted)
@@ -265,7 +269,7 @@ func (n *Node) networkLoop(ctx context.Context) {
 			joined = true
 			n.log.Info("relay joined", "relay", n.netCfg.RelayURL, "nodes", len(nodes))
 		}
-		msgs, err := n.netClient.Poll(ctx, pollWait)
+		msgs, nodes, err := n.netClient.Poll(ctx, pollWait)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -276,6 +280,9 @@ func (n *Node) networkLoop(ctx context.Context) {
 				return
 			}
 			continue
+		}
+		if nodes != nil {
+			n.updateNetNodes(nodes)
 		}
 		var ackIDs []string
 		for _, raw := range msgs {
@@ -291,13 +298,16 @@ func (n *Node) networkLoop(ctx context.Context) {
 			}
 			cancel()
 		}
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if nodes, err := n.netClient.Nodes(rctx); err == nil {
-			n.updateNetNodes(nodes)
-		} else if ctx.Err() == nil {
-			n.log.Warn("relay nodes refresh failed", "err", err)
+		if nodes == nil {
+			// Older relays do not include nodes in the poll response.
+			rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			if nodes, err := n.netClient.Nodes(rctx); err == nil {
+				n.updateNetNodes(nodes)
+			} else if ctx.Err() == nil {
+				n.log.Warn("relay nodes refresh failed", "err", err)
+			}
+			cancel()
 		}
-		cancel()
 	}
 }
 

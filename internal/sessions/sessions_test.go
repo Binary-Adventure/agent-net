@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -18,15 +21,19 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/envelope"
 )
 
+var wakePathRe = regexp.MustCompile(`'((?:[^']|'')*)'`)
+
 type fakeRunner struct {
-	mu        sync.Mutex
-	created   []struct{ name, model, workspace string }
-	prompts   []struct{ id, text string }
-	list      []OpenCodeSession
-	nextID    int
-	createErr error
-	promptErr func(id string) error
-	listErr   error
+	mu           sync.Mutex
+	created      []struct{ name, model, workspace string }
+	shells       []struct{ id, text, command string }
+	synthetics   []struct{ id, text, desc string }
+	list         []OpenCodeSession
+	nextID       int
+	createErr    error
+	shellErr     func(id string) error
+	syntheticErr func(id string) error
+	listErr      error
 }
 
 func (f *fakeRunner) List(ctx context.Context) ([]OpenCodeSession, error) {
@@ -50,23 +57,51 @@ func (f *fakeRunner) Create(ctx context.Context, name, model, workspaceDir strin
 	return CreatedSession{ID: id, Title: name, Model: model}, nil
 }
 
-func (f *fakeRunner) Prompt(ctx context.Context, sessionID, text string) error {
+func (f *fakeRunner) Shell(ctx context.Context, sessionID, command string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.promptErr != nil {
-		if err := f.promptErr(sessionID); err != nil {
+	if f.shellErr != nil {
+		if err := f.shellErr(sessionID); err != nil {
 			return err
 		}
 	}
-	f.prompts = append(f.prompts, struct{ id, text string }{sessionID, text})
+	text := command
+	if m := wakePathRe.FindStringSubmatch(command); len(m) == 2 {
+		p := strings.ReplaceAll(m[1], "''", "'")
+		if data, err := os.ReadFile(p); err == nil {
+			text = string(data)
+		}
+	}
+	f.shells = append(f.shells, struct{ id, text, command string }{sessionID, text, command})
 	return nil
 }
 
-func (f *fakeRunner) snapshot() (created int, prompts []struct{ id, text string }) {
+func (f *fakeRunner) Synthetic(ctx context.Context, sessionID, text, description string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	cp := append([]struct{ id, text string }{}, f.prompts...)
-	return len(f.created), cp
+	if f.syntheticErr != nil {
+		if err := f.syntheticErr(sessionID); err != nil {
+			return err
+		}
+	}
+	f.synthetics = append(f.synthetics, struct{ id, text, desc string }{sessionID, text, description})
+	return nil
+}
+
+func (f *fakeRunner) snapshot() (created int, shells []struct{ id, text string }) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]struct{ id, text string }, 0, len(f.shells))
+	for _, s := range f.shells {
+		out = append(out, struct{ id, text string }{s.id, s.text})
+	}
+	return len(f.created), out
+}
+
+func (f *fakeRunner) syntheticSnapshot() []struct{ id, text, desc string } {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]struct{ id, text, desc string }{}, f.synthetics...)
 }
 
 func newTestConfig(t *testing.T) *config.Config {
@@ -205,11 +240,27 @@ func TestWakeCreatesFreeSessionThenReusesOpen(t *testing.T) {
 	}
 	_, prompts := runner.snapshot()
 	if prompts[0].id != e.ID {
-		t.Fatalf("prompted id = %s, want %s", prompts[0].id, e.ID)
+		t.Fatalf("shell id = %s, want %s", prompts[0].id, e.ID)
 	}
 	for _, want := range []string{"msg1", "t1", "do the thing", "pc-b", "deepseek-v4.1-flash", "untrusted"} {
 		if !strings.Contains(prompts[0].text, want) {
-			t.Errorf("prompt missing %q: %s", want, prompts[0].text)
+			t.Errorf("wake prompt missing %q: %s", want, prompts[0].text)
+		}
+	}
+	synthetics := runner.syntheticSnapshot()
+	if len(synthetics) != 1 || synthetics[0].id != e.ID || synthetics[0].desc != "agent-net: message from pc-b" || !strings.Contains(synthetics[0].text, "latest shell output") {
+		t.Fatalf("synthetic wake = %+v", synthetics)
+	}
+	if strings.Contains(synthetics[0].text, "do the thing") {
+		t.Fatalf("synthetic trigger repeats message text: %s", synthetics[0].text)
+	}
+	// The wake file is removed after delivery.
+	runner.mu.Lock()
+	cmd := runner.shells[0].command
+	runner.mu.Unlock()
+	if m := wakePathRe.FindStringSubmatch(cmd); len(m) == 2 {
+		if _, err := os.Stat(strings.ReplaceAll(m[1], "''", "'")); !os.IsNotExist(err) {
+			t.Fatalf("wake file still exists after delivery: %v", err)
 		}
 	}
 	if _, err := os.Stat(cfg.WorkspaceDir); err == nil {
@@ -250,7 +301,8 @@ func TestWakeAllClosedCreatesNew(t *testing.T) {
 	}
 	// Existing session closed: wake must create a new one.
 	runner.mu.Lock()
-	runner.prompts = nil
+	runner.shells = nil
+	runner.synthetics = nil
 	runner.mu.Unlock()
 	// Reset created count through a fresh runner is impossible mid-test; check ids instead.
 	m.Notify(WakeInput{FromName: "pc-b", FromID: "b", MessageID: "m-closed", Thread: "t", Mailbox: "default", Kind: "command", Text: "hi"})
@@ -386,6 +438,82 @@ func TestWakeSkipsWhenOpencodeCmdEmpty(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n, p := runner.snapshot(); n != 0 || len(p) != 0 {
 		t.Fatalf("wake ran without opencode_cmd: created=%d prompts=%d", n, len(p))
+	}
+}
+
+func TestWakeShellFailureFallsBackToSyntheticNotice(t *testing.T) {
+	cfg := newTestConfig(t)
+	runner := &fakeRunner{shellErr: func(string) error { return errors.New("shell unavailable") }}
+	m := newTestManager(t, cfg, runner)
+	entry, err := m.Create(context.Background(), "alpha", "", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Notify(WakeInput{FromName: "pc-b", FromID: "b", MessageID: "fallback1", Thread: "t", Mailbox: "default", Kind: "command", Text: "fallback text"})
+	waitFor(t, func() bool { return len(runner.syntheticSnapshot()) == 1 })
+	s := runner.syntheticSnapshot()[0]
+	if s.id != entry.ID || s.desc != "agent-net: message from pc-b" || !strings.Contains(s.text, "fallback text") {
+		t.Fatalf("fallback synthetic = %+v", s)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(cfg.DataDir, "wakes")); len(entries) != 0 {
+		t.Fatalf("wake files left after failed shell: %v", entries)
+	}
+}
+
+func TestRunnerUsesLocalOpenCodeServiceHTTP(t *testing.T) {
+	var gotAuth, gotMethod, gotPath, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if ok && user == "opencode" && pass == "secret" {
+			gotAuth = "ok"
+		}
+		gotMethod, gotPath = r.Method, r.URL.Path
+		data, _ := io.ReadAll(r.Body)
+		gotBody = string(data)
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/session":
+			_, _ = io.WriteString(w, `{"data":[{"id":"ses_svc","title":"svc","model":{"providerID":"opencode","id":"deepseek-v4.1-flash-free"}}]}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/session":
+			_, _ = io.WriteString(w, `{"data":{"id":"ses_new","title":"new","model":{"providerID":"opencode","id":"deepseek-v4.1-flash-free"}}}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/shell"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/synthetic"):
+			_, _ = io.WriteString(w, `{"data":{"id":"msg_1","type":"synthetic"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	stateDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(stateDir, "opencode"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	serviceJSON, _ := json.Marshal(map[string]any{"url": srv.URL, "password": "secret", "pid": 1})
+	if err := os.WriteFile(filepath.Join(stateDir, "opencode", "service.json"), serviceJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", stateDir)
+	// No executable exists; direct HTTP must handle every call without CLI fallback.
+	r := newCLIRunner("missing-opencode")
+	list, err := r.List(context.Background())
+	if err != nil || len(list) != 1 || list[0].ID != "ses_svc" || gotAuth != "ok" || gotMethod != http.MethodGet || gotPath != "/api/session" {
+		t.Fatalf("List = %+v, %v; auth=%s req=%s %s", list, err, gotAuth, gotMethod, gotPath)
+	}
+	created, err := r.Create(context.Background(), "new", "opencode/deepseek-v4.1-flash-free", `C:\ws`)
+	if err != nil || created.ID != "ses_new" || gotMethod != http.MethodPost || gotPath != "/api/session" || !strings.Contains(gotBody, `"title":"new"`) || !strings.Contains(gotBody, `"directory":"C:\\ws"`) {
+		t.Fatalf("Create = %+v, %v; req=%s %s %s", created, err, gotMethod, gotPath, gotBody)
+	}
+	if err := r.Shell(context.Background(), "ses_svc", "echo hi"); err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/api/session/ses_svc/shell" || !strings.Contains(gotBody, `"command":"echo hi"`) {
+		t.Fatalf("Shell request = %s %s %s", gotMethod, gotPath, gotBody)
+	}
+	if err := r.Synthetic(context.Background(), "ses_svc", "wake text", "agent-net test"); err != nil {
+		t.Fatalf("Synthetic: %v", err)
+	}
+	if gotPath != "/api/session/ses_svc/synthetic" || !strings.Contains(gotBody, "wake text") || !strings.Contains(gotBody, "agent-net test") {
+		t.Fatalf("Synthetic request = %s %s", gotPath, gotBody)
 	}
 }
 
