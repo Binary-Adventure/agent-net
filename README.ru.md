@@ -20,13 +20,14 @@ agent-net соединяет агентов OpenCode в двух LAN-воркс�
 - Возобновляемая передача датасетов: один файл или каталог, упакованный в детерминированный tar, по LAN-пирам или через relay как возобновляемый блоб; только из `share_roots`, проверка SHA-256, безопасная распаковка, лимит по умолчанию 20 GiB, 2 одновременные передачи в каждом направлении.
 - Stdio MCP-сервер `agentnet mcp -c config.json` с 11 инструментами; OpenCode запускает его на каждую сессию.
 - Реестр сессий `sessions.json` с открытыми и закрытыми сессиями, принятием существующей сессии OpenCode по id или заголовку, автосозданием сессии на бесплатной DeepSeek V4.1 Flash и пробуждением через `opencode api`.
-- CLI `version | init | info | trust | run | mcp | relay | send | wait`; `agentnet version` печатает `agentnet <version> <os>/<arch>`, а `agentnet relay -c relay.json` запускает relay-сервер (`-print-id` создаёт или загружает идентичность relay, печатает 26-символьный `relay_id` и завершается).
+- CLI `version | init | info | trust | run | mcp | relay | join | send | wait`; `agentnet version` печатает `agentnet <version> <os>/<arch>`; `agentnet relay -c relay.json` запускает relay-сервер (`-print-id` создаёт или загружает идентичность relay, печатает 26-символьный `relay_id` и завершается; `-invite [-url URL]` печатает код приглашения и завершается); `agentnet join <invite>` создаёт или обновляет конфиг узла и подключает его к relay.
 - Тесты запускаются через `go test -race ./...`; `.github/workflows/ci.yml` выполняет `go vet ./...` и `go test -race ./...` на Ubuntu с Go 1.22.
 - Релизные сборки: `.github/workflows/release.yml` на теге `v*` выполняет `go vet ./...` и `go test -race ./...`, кросс-компилирует stripped-сборки под `windows/amd64` (`agentnet-windows-amd64.zip`: `agentnet.exe`, `agentnet.bat`, `agentnet-autostart.ps1`, `LICENSE`, `GO-LICENSE`) и `linux/amd64` (`agentnet-linux-amd64.tar.gz`: `agentnet`, `LICENSE`, `GO-LICENSE`), пишет `SHA256SUMS` и создаёт GitHub Release через `gh`.
 - Установщики: `scripts/install.ps1` и `scripts/install.sh` скачивают последний релизный архив вместе с `SHA256SUMS`, проверяют SHA-256 и ставят бинарник (`%LOCALAPPDATA%\agentnet` и пользовательский PATH в Windows, `~/.local/bin` в Linux).
 - Relay-сервер `agentnet relay -c relay.json`: при первом запуске создаёт самоподписанную TLS-идентичность Ed25519 и обслуживает сетевой HTTP API с общим `network_token`, складывает офлайн-конверты и хранит возобновляемые блобы датасетов на диске с очисткой по TTL, квотой конвертов на узел и лимитами размера блоба и общего хранилища; тесты в `internal/relay/relay_test.go` (join, send, poll, ack, broadcast, авторизация, лимиты, TTL, закреплённый relay ID, загрузка/возобновление/скачивание/удаление блоба, квота и очистка блобов).
 - Деплой relay: `.github/workflows/deploy-relay.yml` — ручной workflow `workflow_dispatch` (параметр `listen`, по умолчанию `0.0.0.0:8443`), который собирает stripped-бинарник linux/amd64, копирует его на VPS по SSH, создаёт `relay.json` с `VPS_RELAY_TOKEN`, если файла ещё нет, ставит и перезапускает systemd-юнит `agentnet-relay.service` и печатает `relay_id`; секреты репозитория `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_RELAY_TOKEN`, необязательный `VPS_PORT` (по умолчанию 22), необязательная переменная `VPS_APP_DIR` (по умолчанию `/opt/agentnet-relay`).
 - Сетевой режим: необязательный блок `network` в конфиге заставляет `agentnet run` подключаться к relay, long-poll-ить его, объединять узлы relay с LAN-пирами, маршрутизировать `msg_send` и синхронные запросы `sys.info`/`sessions.*` через relay, передавать датасеты как возобновляемые блобы relay, передавать входящие `agent.msg` в локальный инбокс и пробуждение, а также подтверждать обработанные конверты; офлайн-узлы получают накопленные конверты при переподключении; тесты в `internal/node/network_test.go` (сообщение/ответ, RPC `sys.info` и `sessions.list`, офлайн-spool, файл и каталог датасета через relay, требование идентичности).
+- Приглашения и join: `agentnet://join/<base64url(JSON)>` несёт `relay_url`, `relay_id`, `network_token` и необязательный `name`; его печатает `agentnet relay -invite`, а `agentnet join <invite>` проверяет приглашение и relay, при отсутствии создаёт стартовый конфиг и идентичность Ed25519, задаёт или заменяет блок `network`, подключается к relay и сохраняет конфиг только после успешного join; тесты в `internal/relay` (`TestInviteEncodeParse`) и `cmd/agentnet/main_test.go` (`TestJoinCreatesAndUpdatesConfig`, `TestJoinRejectsBadInviteAndWrongRelay`, `TestDeriveRelayURL`, `TestRelayInviteCommand`).
 
 Не сделано:
 
@@ -38,7 +39,7 @@ agent-net соединяет агентов OpenCode в двух LAN-воркс�
 
 ## Запуск
 
-Требуется: Go 1.22 или новее (`go.mod`) для сборки из исходников; готовые бинарники для `windows/amd64` и `linux/amd64` публикуются в GitHub Releases, а однострочные установщики скачивают их с GitHub (нужен доступ к GitHub). Две машины в одной подсети LAN, TCP-порт из `listen` доступен на каждой (пример `:7420`; откройте его в фаерволе) и свободный TCP `127.0.0.1:7422` для локального API. Пакетные и PowerShell-скрипты в `scripts/` рассчитаны на Windows; CI запускает тесты на Ubuntu. OpenCode CLI с `opencode api` нужен только для пробуждения сессий (`opencode_cmd`); без него сообщения ждут в инбоксе, пока агент не вызовет `inbox_wait`. Relay-серверу нужен доступный TCP-порт (по умолчанию `8443`) и общий `network_token`; вместо доменного имени он использует самоподписанную TLS-идентичность. Сетевому режиму на узле нужны идентичность узла (`agentnet init`) и доступный relay (`relay_url`, `relay_id`, `network_token`). Внешние сервисы, база данных и сторонние зависимости Go не используются.
+Требуется: Go 1.22 или новее (`go.mod`) для сборки из исходников; готовые бинарники для `windows/amd64` и `linux/amd64` публикуются в GitHub Releases, а однострочные установщики скачивают их с GitHub (нужен доступ к GitHub). Две машины в одной подсети LAN, TCP-порт из `listen` доступен на каждой (пример `:7420`; откройте его в фаерволе) и свободный TCP `127.0.0.1:7422` для локального API. Пакетные и PowerShell-скрипты в `scripts/` рассчитаны на Windows; CI запускает тесты на Ubuntu. OpenCode CLI с `opencode api` нужен только для пробуждения сессий (`opencode_cmd`); без него сообщения ждут в инбоксе, пока агент не вызовет `inbox_wait`. Relay-серверу нужен доступный TCP-порт (по умолчанию `8443`) и общий `network_token`; вместо доменного имени он использует самоподписанную TLS-идентичность. Сетевому режиму на узле нужны идентичность узла (`agentnet init`) и доступный relay (`relay_url`, `relay_id`, `network_token`); другу можно подключиться по коду приглашения из `agentnet relay -invite`, который содержит этот токен. Внешние сервисы, база данных и сторонние зависимости Go не используются.
 
 Установка последнего релиза одной командой:
 
@@ -54,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/Binary-Adventure/agent-net/main/scr
 
 Параметры установщика Windows: `-Version vX.Y.Z` выбирает тег релиза, `-InstallDir DIR` меняет каталог установки, `-AssetPath` вместе с `-SumsPath` ставит из локальных файлов, `-NoPath` пропускает добавление в пользовательский PATH. Параметры установщика Linux: `--version=vX.Y.Z` и `--dir=DIR`; он поддерживает только linux x86_64 и печатает подсказку про PATH, если `~/.local/bin` не в PATH.
 
-После установки откройте новый терминал, чтобы применился PATH, и выполните ниже шаги с конфигом, init, trust и run, пропустив строку сборки.
+После установки откройте новый терминал, чтобы применился PATH, и выполните ниже шаги с конфигом, init, trust и run, пропустив строку сборки, или подключитесь к relay через `agentnet join <invite>` (см. Приглашения и join).
 
 Или сборка из исходников и запуск (Windows cmd; в другой ОС замените `copy` на `cp` и уберите `.exe`):
 
@@ -93,7 +94,25 @@ agentnet.exe relay -c relay.json
 
 По умолчанию relay слушает `0.0.0.0:8443` и при первом запуске создаёт идентичность Ed25519 в `identity_dir`; домен не нужен, потому что клиенты закрепляют 26-символьный `relay_id`. Откройте порт прослушивания в фаерволе Windows; за NAT пробросьте порт на роутере. `agentnet.exe relay -c relay.json -print-id` при необходимости создаёт идентичность, печатает `relay_id` и завершается. Чтобы разместить relay на VPS, запустите вручную workflow `deploy-relay` (`.github/workflows/deploy-relay.yml`); подробности — в разделе Relay-сервер в «Как устроено».
 
-Подключение узла к relay (сетевой режим):
+Пригласите друга с машины, где запущен relay:
+
+```bat
+rem напечатать один код приглашения и выйти; -url — публичный адрес https://host:port, доступный другу (или задайте public_url в relay.json)
+agentnet.exe relay -c relay.json -invite -url https://<host>:8443
+```
+
+На машине друга после установки релиза:
+
+```bat
+rem проверить приглашение, при отсутствии создать конфиг и идентичность узла, подключиться к relay и напечатать путь к конфигу
+agentnet.exe join <invite>
+rem запустить узел с путём к конфигу, который напечатал join
+agentnet.exe run -c "<config path from join>"
+```
+
+Приглашение — это `network_token` relay в одном коде, поэтому отправляйте его только тем, кому доверяете доступ к сети. `join` работает и с существующим конфигом, заменяя в нём только блок `network`. Для relay, развёрнутого workflow, напечатайте приглашение на VPS командой `/opt/agentnet-relay/agentnet relay -c /opt/agentnet-relay/relay.json -invite -url https://<VPS_IP>:8443` (или задайте `public_url` в `relay.json`) и откройте порт relay.
+
+Или подключите узел к relay вручную через блок конфига:
 
 ```bat
 rem скопируйте пример конфига с блоком network и задайте relay_url, relay_id и network_token
@@ -126,6 +145,8 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 | Конверт relay | JSON-конверт (`v` 1, `id` из 32 hex-символов, `type` request/response/event, `from` — 26-символьный ID узла, совпадающий с `X-Agentnet-Node`, если заголовок задан, `to` — ID узла или `*` для broadcast); не больше `max_envelope_bytes`, по умолчанию 1 MiB | `internal/relay/relay_test.go` (`TestJoinSendPollAckBroadcast`, `TestRelayAuthLimitsAndTTL`) |
 | Сетевой клиент узла | Необязательный блок `network` из `config.network.example.json` (`relay_url`, `relay_id`, `network_token`, `poll_wait_s`); события-конверты, синхронный RPC и предложения датасетов через relay | `internal/node/network_test.go` (сообщение/ответ, RPC `sys.info` и `sessions.list`, офлайн-spool при переподключении, круговой тест файла и каталога датасета через relay, требование идентичности) |
 | Блоб relay | Сырые байты датасета на `PUT`/`GET`/`DELETE /v1/relay/blob/{tid}` (`tid` — 32 hex-символа в нижнем регистре); `PUT` с `X-Offset` и `Content-Length` возобновляется от 409 с `X-Offset`, `GET` отдаёт поток с `X-Offset` запроса; максимум `max_blob_bytes` по умолчанию 20 GiB, общее хранилище `max_blob_storage_bytes` по умолчанию 40 GiB | `internal/relay/relay_test.go` (`TestBlobUploadResumeDownloadQuotaCleanup`) |
+| Приглашение relay | `agentnet://join/<base64url(JSON)>` с JSON `{v:1, relay_url, relay_id, network_token, name?}`; `relay_url` — `https://`-URL, `relay_id` — 26 символов, непустой `network_token`; начальный префикс `invite:` тоже принимается | `internal/relay` (`TestInviteEncodeParse`); `cmd/agentnet/main_test.go` (`TestRelayInviteCommand`) |
+| Команда join | Аргумент-приглашение для `agentnet join [-c config] [-name name] [-listen 127.0.0.1:7420] [-data-dir dir]`; при отсутствии создаёт стартовый конфиг и идентичность, задаёт блок `network` с `poll_wait_s` 25, подключается и сохраняет только после принятия relay | `cmd/agentnet/main_test.go` (`TestJoinCreatesAndUpdatesConfig`, `TestJoinRejectsBadInviteAndWrongRelay`, `TestDeriveRelayURL`) |
 
 Всё, чего здесь нет, не принимается.
 
@@ -181,7 +202,7 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 
 ### Relay-сервер
 
-`agentnet relay -c relay.json` запускает отдельный хаб, который копит конверты и хранит блобы датасетов для узлов, обращающихся к нему по HTTPS. Он не читает `config.json`; его конфиг содержит поля из `relay.example.json`. При первом запуске он создаёт самоподписанную идентичность Ed25519 в `identity_dir` (`node.key`, `node.crt`) и использует её для TLS 1.3; домен не нужен, потому что клиент закрепляет 26-символьный `relay_id`, вычисленный так же, как ID узла. `-print-id` создаёт или загружает идентичность, печатает `relay_id` и завершается. Запросы авторизуются через `Authorization: Bearer <network_token>`, а ID узла-отправителя передаётся в теле; клиентские сертификаты relay не запрашивает.
+`agentnet relay -c relay.json` запускает отдельный хаб, который копит конверты и хранит блобы датасетов для узлов, обращающихся к нему по HTTPS. Он не читает `config.json`; его конфиг содержит поля из `relay.example.json`. При первом запуске он создаёт самоподписанную идентичность Ed25519 в `identity_dir` (`node.key`, `node.crt`) и использует её для TLS 1.3; домен не нужен, потому что клиент закрепляет 26-символьный `relay_id`, вычисленный так же, как ID узла. `-print-id` создаёт или загружает идентичность, печатает `relay_id` и завершается; `-invite [-url URL]` создаёт или загружает идентичность, печатает код приглашения (см. Приглашения и join) и завершается, не открывая `listen`. Запросы авторизуются через `Authorization: Bearer <network_token>`, а ID узла-отправителя передаётся в теле; клиентские сертификаты relay не запрашивает.
 
 HTTP API на TLS-листенере:
 
@@ -199,7 +220,7 @@ HTTP API на TLS-листенере:
 
 Узлы обращаются к этому API, когда в конфиге задан необязательный блок `network` (см. Сетевой режим ниже).
 
-Деплой на VPS без домена: `.github/workflows/deploy-relay.yml` запускается вручную (`workflow_dispatch`) с параметром `listen` (по умолчанию `0.0.0.0:8443`). Он собирает stripped-бинарник linux/amd64, копирует его через scp в `VPS_APP_DIR` (по умолчанию `/opt/agentnet-relay`), создаёт там `relay.json` из параметра и `VPS_RELAY_TOKEN`, только если файла ещё нет, ставит systemd-юнит `agentnet-relay.service` (`agentnet relay -c <VPS_APP_DIR>/relay.json`, перезапуск при сбое), включает и перезапускает его и печатает `relay_id`. Обязательные секреты репозитория — `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` и `VPS_RELAY_TOKEN`; `VPS_PORT` (по умолчанию 22) необязателен, `VPS_APP_DIR` — необязательная переменная репозитория. Идентичность остаётся самоподписанной и закрепляется по `relay_id`; откройте порт relay в фаерволе VPS.
+Деплой на VPS без домена: `.github/workflows/deploy-relay.yml` запускается вручную (`workflow_dispatch`) с параметром `listen` (по умолчанию `0.0.0.0:8443`). Он собирает stripped-бинарник linux/amd64, копирует его через scp в `VPS_APP_DIR` (по умолчанию `/opt/agentnet-relay`), создаёт там `relay.json` из параметра и `VPS_RELAY_TOKEN`, только если файла ещё нет, ставит systemd-юнит `agentnet-relay.service` (`agentnet relay -c <VPS_APP_DIR>/relay.json`, перезапуск при сбое), включает и перезапускает его и печатает `relay_id`. Обязательные секреты репозитория — `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` и `VPS_RELAY_TOKEN`; `VPS_PORT` (по умолчанию 22) необязателен, `VPS_APP_DIR` — необязательная переменная репозитория. Идентичность остаётся самоподписанной и закрепляется по `relay_id`; откройте порт relay в фаерволе VPS. Чтобы напечатать приглашение для развёрнутого relay, выполните на VPS `/opt/agentnet-relay/agentnet relay -c /opt/agentnet-relay/relay.json -invite -url https://<VPS_IP>:8443` (или задайте `public_url` в `relay.json`).
 
 ### Сетевой режим
 
@@ -216,6 +237,14 @@ Relay API принимает `to: "*"` для broadcast, но `msg_send` адр�
 Получатель обрабатывает `xfer.blob`, проверяет предложение и запускает фоновую загрузку через `GET /v1/relay/blob/{tid}` с текущего смещения своего частичного файла, повторяя до пяти раз через 2, 4, 8, 16 и 32 с. Он проверяет SHA-256 всего файла, затем завершает передачу точно так же, как по LAN: файл переносится, tar безопасно распаковывается в `<incoming_dir>/<peer-name>/`, пишется `.meta/<tid>.json` и доставляется сообщение в инбокс вида `dataset`. Получатель удаляет блоб relay после успеха или терминальной ошибки (несовпадение контрольной суммы, небезопасный tar, `not_found`). Повторный `xfer.blob` для уже полученного или активного `tid` игнорируется.
 
 `done` у отправителя означает, что блоб лежит на relay, а предложение поставлено в очередь, а не что получатель сохранил файл; ошибка на стороне получателя видна как `failed` в его `transfer_status`, и датасет нужно отправить заново. Офлайн-узел получает накопленное событие `xfer.blob` при переподключении и скачивает датасет тогда; и событие, и блоб живут по умолчанию 168 ч (`message_ttl_hours`, `blob_ttl_hours`), поэтому узел, пробывший офлайн дольше, датасет пропустит.
+
+### Приглашения и join
+
+Приглашение — это `agentnet://join/<base64url(JSON)>`, где base64url-полезная нагрузка без паддинга — `{"v":1, "relay_url":"https://...", "relay_id":"<26 chars>", "network_token":"...", "name":"..."}` (`name` необязателен; начальный префикс `invite:` и пробелы по краям принимаются). `agentnet relay -c relay.json -invite [-url https://public:port]` создаёт или загружает идентичность relay, как при обычном запуске, печатает один код приглашения и завершается, не открывая `listen`. `-url` перекрывает `public_url` из конфига; если пусты оба, URL выводится из `listen`: явный не-wildcard хост берётся как есть, wildcard-адрес выбирает первый не-loopback IPv4-интерфейс, а запасной вариант — `127.0.0.1` с портом из `listen`. `public_url` при задании должен быть `https://`-URL. Код содержит `network_token` relay, поэтому приглашение — это секрет сети.
+
+`agentnet join [-c config.json] [-name name] [-listen 127.0.0.1:7420] [-data-dir dir] <invite>` разбирает и проверяет приглашение до обращения к файлам. Путь конфига по умолчанию — `%LOCALAPPDATA%\agentnet\config.json` в Windows и `~/.config/agentnet/config.json` в остальных ОС. Если конфига нет, join создаёт стартовый: имя из `-name` или санитизированное имя хоста (нижний регистр, символы кроме букв, цифр, `-` и `_` заменяются на `-`, не больше 32 символов, запасное `node`), `listen` из `-listen`, `local_api` `127.0.0.1:7422`, `data_dir` из `-data-dir` или `<каталог конфига>/data`, `wait_max_s` 120, пустой `peers`; остальное заполняют значения по умолчанию. Если конфиг уже есть, остальные поля сохраняются, а `-name` (санитизированный) меняет имя.
+
+Join задаёт или заменяет блок `network` на `{relay_url, relay_id, network_token}` из приглашения и `poll_wait_s: 25`, создаёт идентичность Ed25519 в `data_dir`, если её нет, проверяет `GET /v1/relay/info` с контекстом 15 с и отклоняет relay, у которого `relay_id` не совпадает с приглашением, затем вызывает join с именем узла. Файл конфига записывается только после того, как relay принял join; плохое приглашение или чужой relay не оставляют конфига. При успехе join печатает имя и ID узла, URL relay, ID relay и число узлов, путь к конфигу и `next: agentnet run -c "<path>"`.
 
 ## Настройка и структура
 
@@ -238,6 +267,8 @@ Relay API принимает `to: "*"` для broadcast, но `msg_send` адр�
 - `wait_max_s` — предел для таймаутов `inbox_wait`; по умолчанию `120`.
 - `peers` — список `{name, id, addr}`; `id` — 26-символьный ID узла, `addr` — `IP:port`.
 
+`agentnet join <invite>` записывает этот конфиг в `-c path` или по умолчанию в `%LOCALAPPDATA%\agentnet\config.json` в Windows и `~/.config/agentnet/config.json` в остальных ОС; стартовые значения: `listen` `127.0.0.1:7420`, `local_api` `127.0.0.1:7422`, `data_dir` `<каталог конфига>/data`, `wait_max_s` 120, пустой `peers` и блок `network` из приглашения.
+
 Поля сетевого конфига (`network` в `config.network.example.json`):
 
 - `relay_url` — HTTPS-адрес relay, например `https://relay.example.net:8443`; должен быть `https://`-URL.
@@ -251,6 +282,7 @@ Relay API принимает `to: "*"` для broadcast, но `msg_send` адр�
 - `data_dir` — spool, реестр узлов и каталог идентичности по умолчанию; по умолчанию `relay-data`.
 - `identity_dir` — каталог TLS-идентичности relay; по умолчанию `<data_dir>/identity`.
 - `network_token` — обязательный общий секрет; клиенты передают его как `Authorization: Bearer <network_token>`.
+- `public_url` — необязательный публичный `https://`-URL для приглашений, когда не передан `-url`; при задании должен быть `https://`-URL.
 - `message_ttl_hours` — время жизни конверта в часах; по умолчанию `168`.
 - `max_envelopes_per_node` — предел очереди одного получателя; по умолчанию `500`, при переполнении 429.
 - `max_envelope_bytes` — предел размера конверта; по умолчанию `1048576` (1 MiB), при превышении 413.

@@ -20,13 +20,14 @@ Working:
 - Resumable dataset transfer of one file or a directory packed as a deterministic tar over LAN peers or through the relay as a resumable blob, restricted to `share_roots`, verified by SHA-256, extracted safely, 20 GiB default cap, 2 concurrent transfers per direction.
 - Stdio MCP server `agentnet mcp -c config.json` with 11 tools; OpenCode launches it per session.
 - Session registry `sessions.json` with open and closed sessions, adoption of an existing OpenCode session by id or title, auto-creation of a free DeepSeek V4.1 Flash session, and wake through `opencode api`.
-- CLI `version | init | info | trust | run | mcp | relay | send | wait`; `agentnet version` prints `agentnet <version> <os>/<arch>`, and `agentnet relay -c relay.json` starts the relay hub (`-print-id` initializes or loads the relay identity, prints the 26-character `relay_id` and exits).
+- CLI `version | init | info | trust | run | mcp | relay | join | send | wait`; `agentnet version` prints `agentnet <version> <os>/<arch>`; `agentnet relay -c relay.json` starts the relay hub (`-print-id` initializes or loads the relay identity, prints the 26-character `relay_id` and exits; `-invite [-url URL]` prints an invite code and exits); `agentnet join <invite>` creates or updates a node config and joins the relay.
 - Tests under `go test -race ./...`; `.github/workflows/ci.yml` runs `go vet ./...` and `go test -race ./...` on Ubuntu with Go 1.22.
 - Release builds: `.github/workflows/release.yml` runs `go vet ./...` and `go test -race ./...` on a `v*` tag, cross-builds stripped `windows/amd64` (`agentnet-windows-amd64.zip`: `agentnet.exe`, `agentnet.bat`, `agentnet-autostart.ps1`, `LICENSE`, `GO-LICENSE`) and `linux/amd64` (`agentnet-linux-amd64.tar.gz`: `agentnet`, `LICENSE`, `GO-LICENSE`), writes `SHA256SUMS` and creates a GitHub Release with `gh`.
 - Installers: `scripts/install.ps1` and `scripts/install.sh` download the latest release asset with `SHA256SUMS`, verify SHA-256 and install the binary (`%LOCALAPPDATA%\agentnet` plus the user PATH on Windows, `~/.local/bin` on Linux).
 - Relay hub `agentnet relay -c relay.json`: creates an Ed25519 self-signed TLS identity on first run and serves the network HTTP API with a shared `network_token`, spooling offline envelopes and storing resumable dataset blobs on disk with TTL cleanup, a per-node envelope quota, and per-blob and total blob storage caps; tests in `internal/relay/relay_test.go` (join, send, poll, ack, broadcast, auth, limits, TTL, pinned relay ID, blob upload/resume/download/delete, blob quota and cleanup).
 - Relay deploy: `.github/workflows/deploy-relay.yml` is a manual `workflow_dispatch` workflow (input `listen`, default `0.0.0.0:8443`) that builds a stripped linux/amd64 binary, copies it to a VPS over SSH, creates `relay.json` with `VPS_RELAY_TOKEN` if missing, installs and restarts the systemd unit `agentnet-relay.service`, and prints `relay_id`; repository secrets `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_RELAY_TOKEN`, optional `VPS_PORT` (default 22), optional variable `VPS_APP_DIR` (default `/opt/agentnet-relay`).
 - Network mode: an optional `network` config block makes `agentnet run` join the relay, long-poll it, merge relay nodes with LAN peers, route `msg_send` and synchronous `sys.info`/`sessions.*` requests through the relay, transfer datasets as resumable relay blobs, feed incoming `agent.msg` into the local inbox and wake bridge, and ack processed envelopes; offline nodes get spooled envelopes on reconnect; tests in `internal/node/network_test.go` (message/reply, `sys.info` and `sessions.list` RPC, offline spool, file and directory datasets over relay, identity required).
+- Invites and join: `agentnet://join/<base64url(JSON)>` carries `relay_url`, `relay_id`, `network_token` and optional `name`; `agentnet relay -invite` prints it, and `agentnet join <invite>` validates the invite and relay, creates a starter config and Ed25519 identity if missing, sets or replaces the `network` block, joins the relay and saves the config only after a successful join; tests in `internal/relay` (`TestInviteEncodeParse`) and `cmd/agentnet/main_test.go` (`TestJoinCreatesAndUpdatesConfig`, `TestJoinRejectsBadInviteAndWrongRelay`, `TestDeriveRelayURL`, `TestRelayInviteCommand`).
 
 Not built:
 
@@ -38,7 +39,7 @@ Not built:
 
 ## Quick start
 
-Requirements: Go 1.22 or newer (`go.mod`) for a source build; prebuilt binaries for `windows/amd64` and `linux/amd64` come from GitHub Releases, and the one-line installers download them from GitHub (network access to GitHub needed). Two machines on the same LAN subnet, the TCP port set in `listen` reachable on each (example `:7420`; open it in the firewall) and TCP `127.0.0.1:7422` free for the local API. The batch and PowerShell helpers in `scripts/` target Windows; CI runs the tests on Ubuntu. OpenCode CLI with `opencode api` is needed only for the session wake bridge (`opencode_cmd`); without it, messages wait in the inbox until an agent calls `inbox_wait`. The relay hub needs a reachable TCP port (default `8443`) and a shared `network_token`; it uses a self-signed TLS identity instead of a domain name. Network mode on a node needs a node identity (`agentnet init`) and a reachable relay (`relay_url`, `relay_id`, `network_token`). No external service, database or third-party Go dependency is used.
+Requirements: Go 1.22 or newer (`go.mod`) for a source build; prebuilt binaries for `windows/amd64` and `linux/amd64` come from GitHub Releases, and the one-line installers download them from GitHub (network access to GitHub needed). Two machines on the same LAN subnet, the TCP port set in `listen` reachable on each (example `:7420`; open it in the firewall) and TCP `127.0.0.1:7422` free for the local API. The batch and PowerShell helpers in `scripts/` target Windows; CI runs the tests on Ubuntu. OpenCode CLI with `opencode api` is needed only for the session wake bridge (`opencode_cmd`); without it, messages wait in the inbox until an agent calls `inbox_wait`. The relay hub needs a reachable TCP port (default `8443`) and a shared `network_token`; it uses a self-signed TLS identity instead of a domain name. Network mode on a node needs a node identity (`agentnet init`) and a reachable relay (`relay_url`, `relay_id`, `network_token`); a friend can join with an invite code from `agentnet relay -invite`, which carries that token. No external service, database or third-party Go dependency is used.
 
 Install a release with one command:
 
@@ -54,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/Binary-Adventure/agent-net/main/scr
 
 Windows installer parameters: `-Version vX.Y.Z` selects a release tag, `-InstallDir DIR` changes the target directory, `-AssetPath` with `-SumsPath` installs from local files, `-NoPath` skips the user PATH update. Linux installer parameters: `--version=vX.Y.Z` and `--dir=DIR`; it accepts linux x86_64 only and prints a PATH hint when `~/.local/bin` is not on PATH.
 
-After installing, open a new terminal so the PATH change takes effect, then run the config, init, trust and run steps below, skipping the build line.
+After installing, open a new terminal so the PATH change takes effect, then run the config, init, trust and run steps below, skipping the build line, or join a relay with `agentnet join <invite>` (see Invites and join).
 
 Or build from source and run (Windows cmd; on another OS replace `copy` with `cp` and drop `.exe`):
 
@@ -93,7 +94,25 @@ agentnet.exe relay -c relay.json
 
 The relay listens on `0.0.0.0:8443` by default and creates its Ed25519 identity in `identity_dir` on first run; no domain is needed because clients pin the 26-character `relay_id`. Open the listen port in the Windows firewall; behind NAT, forward the port on the router. `agentnet.exe relay -c relay.json -print-id` initializes the identity if needed, prints the `relay_id` and exits. To host the relay on a VPS instead, run the manual `deploy-relay` workflow (`.github/workflows/deploy-relay.yml`); details are in Relay hub under How it works.
 
-Connect a node to the relay (network mode):
+Invite a friend from the relay host:
+
+```bat
+rem print one invite code and exit; -url is the public https://host:port the friend can reach (or set public_url in relay.json)
+agentnet.exe relay -c relay.json -invite -url https://<host>:8443
+```
+
+On the friend's machine, after installing the release:
+
+```bat
+rem validate the invite, create the config and node identity if missing, join the relay and print the config path
+agentnet.exe join <invite>
+rem start the node with the config path printed by join
+agentnet.exe run -c "<config path from join>"
+```
+
+The invite is the relay's `network_token` in one code, so send it only to people you trust with the network. `join` works with an existing config and only replaces its `network` block. For a relay deployed by the workflow, print the invite on the VPS with `/opt/agentnet-relay/agentnet relay -c /opt/agentnet-relay/relay.json -invite -url https://<VPS_IP>:8443` (or set `public_url` in `relay.json`) and open the relay port.
+
+Or connect a node to the relay manually with the config block:
 
 ```bat
 rem copy the example config with the network block and set relay_url, relay_id and network_token
@@ -126,6 +145,8 @@ agentnet.exe send -c config.json --to pc-b --method sys.ping
 | Relay envelope | JSON envelope (`v` 1, 32-hex `id`, `type` request/response/event, `from` 26-character node ID matching `X-Agentnet-Node` when that header is set, `to` node ID or `*` for broadcast); max `max_envelope_bytes`, default 1 MiB | `internal/relay/relay_test.go` (`TestJoinSendPollAckBroadcast`, `TestRelayAuthLimitsAndTTL`) |
 | Node network client | Optional `network` block from `config.network.example.json` (`relay_url`, `relay_id`, `network_token`, `poll_wait_s`); envelope events, synchronous RPC and dataset offers over the relay | `internal/node/network_test.go` (message/reply, `sys.info` and `sessions.list` RPC, offline spool on reconnect, file and directory dataset round trip over relay, identity required) |
 | Relay blob | Raw dataset bytes at `PUT`/`GET`/`DELETE /v1/relay/blob/{tid}` (`tid` 32 lowercase hex); `PUT` with `X-Offset` and `Content-Length` resumes from a 409 `X-Offset`, `GET` streams from the request's `X-Offset`; max `max_blob_bytes` default 20 GiB, total `max_blob_storage_bytes` default 40 GiB | `internal/relay/relay_test.go` (`TestBlobUploadResumeDownloadQuotaCleanup`) |
+| Relay invite | `agentnet://join/<base64url(JSON)>` with JSON `{v:1, relay_url, relay_id, network_token, name?}`; `relay_url` an `https://` URL, `relay_id` 26 characters, non-empty `network_token`; a leading `invite:` is also accepted | `internal/relay` (`TestInviteEncodeParse`); `cmd/agentnet/main_test.go` (`TestRelayInviteCommand`) |
+| Join command | Invite argument to `agentnet join [-c config] [-name name] [-listen 127.0.0.1:7420] [-data-dir dir]`; creates a starter config and identity if missing, sets the `network` block with `poll_wait_s` 25, joins and saves only after the relay accepts | `cmd/agentnet/main_test.go` (`TestJoinCreatesAndUpdatesConfig`, `TestJoinRejectsBadInviteAndWrongRelay`, `TestDeriveRelayURL`) |
 
 Anything not listed is not accepted.
 
@@ -181,7 +202,7 @@ When `opencode_cmd` ends in `.cmd` or `.bat`, the runner resolves `node_modules\
 
 ### Relay hub
 
-`agentnet relay -c relay.json` runs a separate hub that spools envelopes and stores dataset blobs between nodes that talk to it over HTTPS. It does not read `config.json`; its own config has the fields of `relay.example.json`. On first run it creates an Ed25519 self-signed identity in `identity_dir` (`node.key`, `node.crt`) and uses it for TLS 1.3; no domain is needed because a client pins the 26-character `relay_id`, derived the same way as a node ID. `-print-id` initializes or loads the identity, prints the `relay_id` and exits. Requests are authenticated by `Authorization: Bearer <network_token>` and a sender's node ID travels in the payload; the relay does not ask for client certificates.
+`agentnet relay -c relay.json` runs a separate hub that spools envelopes and stores dataset blobs between nodes that talk to it over HTTPS. It does not read `config.json`; its own config has the fields of `relay.example.json`. On first run it creates an Ed25519 self-signed identity in `identity_dir` (`node.key`, `node.crt`) and uses it for TLS 1.3; no domain is needed because a client pins the 26-character `relay_id`, derived the same way as a node ID. `-print-id` initializes or loads the identity, prints the `relay_id` and exits; `-invite [-url URL]` initializes or loads the identity, prints an invite code (see Invites and join) and exits without binding `listen`. Requests are authenticated by `Authorization: Bearer <network_token>` and a sender's node ID travels in the payload; the relay does not ask for client certificates.
 
 HTTP API on the TLS listener:
 
@@ -199,7 +220,7 @@ Every endpoint except `info` requires the bearer token; a missing or wrong token
 
 Nodes connect to this API when the optional `network` block is configured (see Network mode below).
 
-Deploy to a VPS without a domain: `.github/workflows/deploy-relay.yml` is manual (`workflow_dispatch`) with input `listen` (default `0.0.0.0:8443`). It builds a stripped linux/amd64 binary, copies it with scp to `VPS_APP_DIR` (default `/opt/agentnet-relay`), creates `relay.json` there from the input and `VPS_RELAY_TOKEN` only if the file does not exist, installs the systemd unit `agentnet-relay.service` (`agentnet relay -c <VPS_APP_DIR>/relay.json`, restart on failure), enables and restarts it, and prints `relay_id`. Required repository secrets are `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` and `VPS_RELAY_TOKEN`; `VPS_PORT` (default 22) is optional, and `VPS_APP_DIR` is an optional repository variable. The identity stays self-signed and is pinned by `relay_id`; open the relay port in the VPS firewall.
+Deploy to a VPS without a domain: `.github/workflows/deploy-relay.yml` is manual (`workflow_dispatch`) with input `listen` (default `0.0.0.0:8443`). It builds a stripped linux/amd64 binary, copies it with scp to `VPS_APP_DIR` (default `/opt/agentnet-relay`), creates `relay.json` there from the input and `VPS_RELAY_TOKEN` only if the file does not exist, installs the systemd unit `agentnet-relay.service` (`agentnet relay -c <VPS_APP_DIR>/relay.json`, restart on failure), enables and restarts it, and prints `relay_id`. Required repository secrets are `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY` and `VPS_RELAY_TOKEN`; `VPS_PORT` (default 22) is optional, and `VPS_APP_DIR` is an optional repository variable. The identity stays self-signed and is pinned by `relay_id`; open the relay port in the VPS firewall. To print an invite for the deployed relay, run on the VPS `/opt/agentnet-relay/agentnet relay -c /opt/agentnet-relay/relay.json -invite -url https://<VPS_IP>:8443` (or set `public_url` in `relay.json`).
 
 ### Network mode
 
@@ -216,6 +237,14 @@ Dataset transfer to a relay node uses the relay blob API. The sender packs a dir
 The receiver handles `xfer.blob` by validating the offer and starting a background download from `GET /v1/relay/blob/{tid}` at the current offset of its partial file, retrying up to five times after 2, 4, 8, 16 and 32 s. It verifies the SHA-256 over the whole file, then finalizes exactly like a LAN transfer: a file is moved, a tar is safely extracted under `<incoming_dir>/<peer-name>/`, `.meta/<tid>.json` is written, and an inbox message of kind `dataset` is delivered. The receiver deletes the relay blob after success or a terminal failure (checksum mismatch, unsafe tar, `not_found`). A duplicate `xfer.blob` for a received or active `tid` is ignored.
 
 The sender's `done` means the blob is on the relay and the offer is queued, not that the receiver stored the file; a receiver-side failure shows as `failed` in the receiver's `transfer_status`, and the dataset must be sent again. A node that is offline receives the spooled `xfer.blob` event on reconnect and downloads then; both the event and the blob expire after 168 h by default (`message_ttl_hours`, `blob_ttl_hours`), so a node offline longer than that misses the dataset.
+
+### Invites and join
+
+An invite is `agentnet://join/<base64url(JSON)>`, where the unpadded base64url payload is `{"v":1, "relay_url":"https://...", "relay_id":"<26 chars>", "network_token":"...", "name":"..."}` (`name` is optional; a leading `invite:` and surrounding spaces are accepted). `agentnet relay -c relay.json -invite [-url https://public:port]` initializes or loads the relay identity like a normal start, prints one invite code and exits without listening. `-url` overrides the config's `public_url`; when both are empty the URL is derived from `listen`: an explicit non-wildcard host is used as is, a wildcard address picks the first non-loopback IPv4 interface, and the fallback is `127.0.0.1` with the `listen` port. `public_url` must be an `https://` URL when set. The code contains the relay's `network_token`, so treat the invite as the network secret.
+
+`agentnet join [-c config.json] [-name name] [-listen 127.0.0.1:7420] [-data-dir dir] <invite>` parses and validates the invite before touching any file. The default config path is `%LOCALAPPDATA%\agentnet\config.json` on Windows and `~/.config/agentnet/config.json` elsewhere. If the config does not exist, join creates a starter config: name from `-name` or the sanitized hostname (lowercase, characters other than letters, digits, `-` and `_` become `-`, at most 32 characters, fallback `node`), `listen` from `-listen`, `local_api` `127.0.0.1:7422`, `data_dir` from `-data-dir` or `<config dir>/data`, `wait_max_s` 120, empty `peers`; defaults fill the rest. If the config exists, other fields are preserved and `-name` (sanitized) overrides the name.
+
+Join sets or replaces the `network` block with `{relay_url, relay_id, network_token}` from the invite and `poll_wait_s: 25`, creates an Ed25519 identity in `data_dir` if none exists, checks `GET /v1/relay/info` with a 15 s context and rejects a relay whose `relay_id` differs from the invite, then calls join with the node name. The config file is written only after the relay accepts the join; a bad invite or wrong relay leaves no config behind. On success join prints the joined name and node ID, the relay URL, relay ID and node count, the config path, and `next: agentnet run -c "<path>"`.
 
 ## Configuration and layout
 
@@ -238,6 +267,8 @@ Config fields (`config.example.json`):
 - `wait_max_s` — cap for `inbox_wait` timeouts; default `120`.
 - `peers` — list of `{name, id, addr}`; `id` is the 26-character node ID, `addr` is `IP:port`.
 
+`agentnet join <invite>` writes this config at `-c path`, or by default `%LOCALAPPDATA%\agentnet\config.json` on Windows and `~/.config/agentnet/config.json` elsewhere; starter values are `listen` `127.0.0.1:7420`, `local_api` `127.0.0.1:7422`, `data_dir` `<config dir>/data`, `wait_max_s` 120, empty `peers`, and the `network` block from the invite.
+
 Network config fields (`network` in `config.network.example.json`):
 
 - `relay_url` — relay HTTPS URL, for example `https://relay.example.net:8443`; must be an `https://` URL.
@@ -251,6 +282,7 @@ Relay config fields (`relay.example.json`):
 - `data_dir` — spool, node registry and default identity location; default `relay-data`.
 - `identity_dir` — relay TLS identity directory; default `<data_dir>/identity`.
 - `network_token` — required shared secret; clients send it as `Authorization: Bearer <network_token>`.
+- `public_url` — optional public `https://` URL used in invites when `-url` is not passed; must be an `https://` URL.
 - `message_ttl_hours` — envelope lifetime in hours; default `168`.
 - `max_envelopes_per_node` — per-recipient queue cap; default `500`, overflow returns 429.
 - `max_envelope_bytes` — envelope size cap; default `1048576` (1 MiB), overflow returns 413.
