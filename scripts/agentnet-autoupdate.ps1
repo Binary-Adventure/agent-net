@@ -9,6 +9,7 @@ $TaskName = 'agentnet-update'
 $AppDir = Join-Path $env:LOCALAPPDATA 'agentnet'
 $installedExe = Join-Path $AppDir 'agentnet.exe'
 $runScript = Join-Path $AppDir 'run-update.ps1'
+$runVbs = Join-Path $AppDir 'run-update.vbs'
 
 switch ($Action.ToLower()) {
     'install' {
@@ -28,14 +29,22 @@ switch ($Action.ToLower()) {
             "& `$exe update -restart *>> `$log"
         )
         [System.IO.File]::WriteAllText($runScript, ($lines -join [Environment]::NewLine) + [Environment]::NewLine, $utf8)
-        $arg = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $runScript + '"'
-        $taskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+        # wscript.exe is a GUI-subsystem launcher, so the task starts PowerShell hidden without a console flash.
+        $vbs = @(
+            'Set sh = CreateObject("WScript.Shell")',
+            ('code = sh.Run("powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""' + $runScript + '""", 0, True)'),
+            'WScript.Quit code'
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText($runVbs, $vbs + "`r`n", $utf8)
+        $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+        $taskAction = New-ScheduledTaskAction -Execute $wscript -Argument ('//B //Nologo "' + $runVbs + '"')
         $user = "$env:USERDOMAIN\$env:USERNAME"
         $t1 = New-ScheduledTaskTrigger -AtLogOn -User $user
         $t2 = New-ScheduledTaskTrigger -Daily -At 12:00
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
         Register-ScheduledTask -TaskName $TaskName -Action $taskAction -Trigger @($t1, $t2) -Settings $settings -Description 'agent-net auto-update from GitHub releases' -Force | Out-Null
-        Write-Output "autoupdate installed: task '$TaskName' runs at logon and daily 12:00"
+        Write-Output "autoupdate installed: task '$TaskName' runs at logon and daily 12:00 silently"
+        Write-Output "launcher: $runVbs"
         Write-Output "log: $log"
     }
     'remove' {

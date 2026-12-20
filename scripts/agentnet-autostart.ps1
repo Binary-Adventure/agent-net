@@ -9,13 +9,17 @@ $TaskName = 'agentnet'
 $AppDir = Join-Path $env:LOCALAPPDATA 'agentnet'
 $installedExe = Join-Path $AppDir 'agentnet.exe'
 $startScript = Join-Path $AppDir 'start-agentnet.ps1'
+$startVbs = Join-Path $AppDir 'start-agentnet.vbs'
 
 switch ($Action.ToLower()) {
     'install' {
         if (-not (Test-Path -LiteralPath $Exe)) { throw "exe not found: $Exe" }
         if (-not (Test-Path -LiteralPath $Config)) { throw "config not found: $Config; run setup first" }
         New-Item -ItemType Directory -Force -Path $AppDir | Out-Null
-        Copy-Item -LiteralPath $Exe -Destination $installedExe -Force
+        $srcPath = (Resolve-Path -LiteralPath $Exe).Path
+        if (-not (Test-Path -LiteralPath $installedExe) -or ($srcPath -ine $installedExe)) {
+            Copy-Item -LiteralPath $Exe -Destination $installedExe -Force
+        }
         $log = Join-Path $AppDir 'agentnet.log'
         $lines = @(
             "`$exe = '$installedExe'",
@@ -25,14 +29,22 @@ switch ($Action.ToLower()) {
         )
         $utf8 = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($startScript, ($lines -join [Environment]::NewLine) + [Environment]::NewLine, $utf8)
-        $arg = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $startScript + '"'
-        $taskAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
+        # wscript.exe is a GUI-subsystem launcher, so the task starts PowerShell hidden without a console flash.
+        $vbs = @(
+            'Set sh = CreateObject("WScript.Shell")',
+            ('code = sh.Run("powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File ""' + $startScript + '""", 0, True)'),
+            'WScript.Quit code'
+        ) -join "`r`n"
+        [System.IO.File]::WriteAllText($startVbs, $vbs + "`r`n", $utf8)
+        $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+        $taskAction = New-ScheduledTaskAction -Execute $wscript -Argument ('//B //Nologo "' + $startVbs + '"')
         $user = "$env:USERDOMAIN\$env:USERNAME"
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
         Register-ScheduledTask -TaskName $TaskName -Action $taskAction -Trigger $trigger -Settings $settings -Description 'agent-net daemon' -Force | Out-Null
-        Write-Output "autostart installed: task '$TaskName' runs at logon"
+        Write-Output "autostart installed: task '$TaskName' runs at logon silently"
         Write-Output "installed exe: $installedExe"
+        Write-Output "launcher: $startVbs"
         Write-Output "log: $log"
         Write-Output "start now without relogon: schtasks /Run /TN $TaskName"
     }
