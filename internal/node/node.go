@@ -29,6 +29,7 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/relay"
 	"github.com/Binary-Adventure/agent-net/internal/sessions"
 	"github.com/Binary-Adventure/agent-net/internal/tools"
+	"github.com/Binary-Adventure/agent-net/internal/update"
 	"github.com/Binary-Adventure/agent-net/internal/xfer"
 )
 
@@ -765,6 +766,20 @@ func (n *Node) Transfers(id string) []xfer.Status {
 
 func (n *Node) ReceivedDatasets() []xfer.ReceivedDataset {
 	return n.xfer.Received()
+}
+
+func (n *Node) UpdateStatus() update.Status {
+	st, err := update.ReadStatus(n.cfg.DataDir)
+	if err != nil || !st.Checked {
+		return update.Status{Current: envelope.Version, Repo: update.DefaultRepo}
+	}
+	if st.Current == "" {
+		st.Current = envelope.Version
+	}
+	if st.Repo == "" {
+		st.Repo = update.DefaultRepo
+	}
+	return st
 }
 
 func (n *Node) isLocalSessionTarget(to string) bool {

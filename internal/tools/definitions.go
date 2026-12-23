@@ -21,6 +21,17 @@ func Definitions() []Definition {
 			},
 		},
 		{
+			Name: "update_status",
+			Description: "Read-only status of this node's version and the latest GitHub release from the daemon background check " +
+				"(checked, current, latest, update_available, checked_at, repo). Does not trigger a check, download or wake. " +
+				ModelLimitNote,
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+		},
+		{
 			Name: "msg_send",
 			Description: "Send an agent message to a peer's inbox (async event, 202 means stored on the peer's disk). " +
 				"kind: message|command|reply. thread defaults to the new message id; for a reply reuse the original thread and set reply_to to the message id you answer. " +

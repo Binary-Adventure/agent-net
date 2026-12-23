@@ -11,6 +11,7 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/envelope"
 	"github.com/Binary-Adventure/agent-net/internal/inbox"
 	"github.com/Binary-Adventure/agent-net/internal/sessions"
+	"github.com/Binary-Adventure/agent-net/internal/update"
 	"github.com/Binary-Adventure/agent-net/internal/xfer"
 )
 
@@ -41,6 +42,7 @@ type Backend interface {
 	SessionsList(ctx context.Context, peer string) ([]sessions.PeerSessions, error)
 	SessionCreate(ctx context.Context, to, name, model string) (string, sessions.Entry, error)
 	SessionSetOpen(ctx context.Context, to, id string, open bool) (string, sessions.Entry, error)
+	UpdateStatus() update.Status
 }
 
 type Handler func(ctx context.Context, args json.RawMessage) (any, error)
@@ -63,6 +65,7 @@ func New(b Backend) *Registry {
 	r.handlers["session_create"] = r.sessionCreate
 	r.handlers["session_open"] = r.sessionOpen
 	r.handlers["session_close"] = r.sessionClose
+	r.handlers["update_status"] = r.updateStatus
 	return r
 }
 
@@ -356,6 +359,14 @@ func (r *Registry) sessionOpen(ctx context.Context, args json.RawMessage) (any, 
 
 func (r *Registry) sessionClose(ctx context.Context, args json.RawMessage) (any, error) {
 	return r.sessionSetOpen(ctx, args, false)
+}
+
+func (r *Registry) updateStatus(ctx context.Context, args json.RawMessage) (any, error) {
+	var a struct{}
+	if err := decodeArgs(args, &a); err != nil {
+		return nil, err
+	}
+	return r.b.UpdateStatus(), nil
 }
 
 func (r *Registry) sessionSetOpen(ctx context.Context, args json.RawMessage, open bool) (any, error) {

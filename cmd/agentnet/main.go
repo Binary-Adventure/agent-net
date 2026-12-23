@@ -430,6 +430,14 @@ func cmdInfo(args []string) int {
 	fmt.Printf("listen: %s\n", cfg.Listen)
 	fmt.Printf("local_api: %s\n", cfg.LocalAPI)
 	fmt.Printf("data_dir: %s\n", cfg.DataDir)
+	fmt.Printf("version: %s\n", envelope.Version)
+	if st, err := update.ReadStatus(cfg.DataDir); err == nil && st.Checked {
+		fmt.Printf("latest: %s\n", st.Latest)
+		fmt.Printf("update_available: %t\n", st.UpdateAvailable)
+		fmt.Printf("update_checked_at: %s\n", st.CheckedAt)
+	} else {
+		fmt.Println("update_check: no background check result yet")
+	}
 	for _, p := range cfg.Peers {
 		fmt.Printf("peer: %s id=%s addr=%s\n", p.Name, p.ID, p.Addr)
 	}
@@ -515,7 +523,7 @@ func cmdRun(args []string) int {
 		return 1
 	}
 	logger.Info("agentnet running", "name", cfg.Name, "listen", n.Addr(), "local_api", n.LocalAPIAddr())
-	checker := &update.Checker{Logger: logger, CurrentVersion: envelope.Version}
+	checker := &update.Checker{Logger: logger, CurrentVersion: envelope.Version, StatusPath: update.StatusPath(cfg.DataDir)}
 	go checker.Run(ctx)
 	<-ctx.Done()
 	n.Close()

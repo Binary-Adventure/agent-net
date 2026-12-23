@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/node"
 	"github.com/Binary-Adventure/agent-net/internal/testutil"
 	"github.com/Binary-Adventure/agent-net/internal/tools"
+	"github.com/Binary-Adventure/agent-net/internal/update"
 )
 
 func startPair(t *testing.T) (a, b *node.Node, cfgB *config.Config) {
@@ -387,6 +389,56 @@ func TestAgentMsgDialogAndLocalAPI(t *testing.T) {
 	}
 	if len(peers) != 1 || peers[0].Name != "a" || !peers[0].Online || peers[0].Version != envelope.Version {
 		t.Fatalf("peers_list = %+v", peers)
+	}
+}
+
+func TestUpdateStatusTool(t *testing.T) {
+	_, b, cfgB := startPair(t)
+	token, err := localapi.LoadToken(cfgB.DataDir)
+	if err != nil {
+		t.Fatalf("load token: %v", err)
+	}
+	clientB := localapi.NewClient("http://"+b.LocalAPIAddr(), token)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	raw, err := clientB.Call(ctx, "update_status", nil)
+	if err != nil {
+		t.Fatalf("update_status: %v", err)
+	}
+	var st update.Status
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("decode update_status: %v (%s)", err, raw)
+	}
+	if st.Checked || st.Current != envelope.Version || st.Repo != update.DefaultRepo {
+		t.Fatalf("update_status before check = %+v, want current %s and unchecked", st, envelope.Version)
+	}
+
+	saved := update.Status{
+		Checked:         true,
+		Current:         "v0.7.1",
+		Latest:          "v9.9.9",
+		UpdateAvailable: true,
+		CheckedAt:       "2026-12-23T00:00:00Z",
+		Repo:            update.DefaultRepo,
+	}
+	data, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(update.StatusPath(cfgB.DataDir), data, 0o600); err != nil {
+		t.Fatalf("write status: %v", err)
+	}
+	raw, err = clientB.Call(ctx, "update_status", nil)
+	if err != nil {
+		t.Fatalf("update_status after check: %v", err)
+	}
+	st = update.Status{}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("decode update_status: %v (%s)", err, raw)
+	}
+	if !st.Checked || st.Current != "v0.7.1" || st.Latest != "v9.9.9" || !st.UpdateAvailable || st.CheckedAt != saved.CheckedAt {
+		t.Fatalf("update_status after check = %+v", st)
 	}
 }
 

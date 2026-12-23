@@ -22,6 +22,7 @@ type Checker struct {
 	HTTPClient     *http.Client
 	Interval       time.Duration
 	InitialDelay   time.Duration
+	StatusPath     string
 }
 
 // Run checks for updates until ctx is canceled. Errors are logged at debug
@@ -57,6 +58,19 @@ func (c *Checker) Run(ctx context.Context) {
 		if err != nil {
 			logger.Debug("version check failed", "err", err)
 		} else {
+			if c.StatusPath != "" {
+				st := Status{
+					Checked:         true,
+					Current:         res.Current,
+					Latest:          res.Latest,
+					UpdateAvailable: res.UpdateAvailable,
+					CheckedAt:       time.Now().UTC().Format(time.RFC3339),
+					Repo:            repo,
+				}
+				if err := writeStatus(c.StatusPath, st); err != nil {
+					logger.Debug("version check status write failed", "err", err)
+				}
+			}
 			logger.Info("version check", "current", res.Current, "latest", res.Latest, "update_available", res.UpdateAvailable, "repo", repo)
 			if res.UpdateAvailable {
 				logger.Warn("agentnet update available", "current", res.Current, "latest", res.Latest, "hint", "agentnet update")

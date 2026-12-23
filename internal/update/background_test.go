@@ -97,3 +97,53 @@ func TestCheckerLogsAvailableUpdateAndStops(t *testing.T) {
 		t.Fatal("Run did not return after cancel")
 	}
 }
+
+func TestCheckerWritesStatusFile(t *testing.T) {
+	srv := startFakeRelease(t, "v9.9.9", "", nil, false)
+	dir := t.TempDir()
+	c := &Checker{
+		CurrentVersion: "v0.7.1",
+		APIBaseURL:     srv.URL,
+		HTTPClient:     srv.Client(),
+		Interval:       time.Hour,
+		StatusPath:     StatusPath(dir),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	var st Status
+	var lastErr error
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, lastErr = ReadStatus(dir)
+		if lastErr == nil && st.Checked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status not written in time: %v", lastErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st.Current != "v0.7.1" || st.Latest != "v9.9.9" || !st.UpdateAvailable || st.CheckedAt == "" || st.Repo != DefaultRepo {
+		t.Fatalf("status = %+v", st)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+
+	if _, err := ReadStatus(t.TempDir()); err == nil {
+		t.Fatal("ReadStatus on missing file returned nil error")
+	}
+}
