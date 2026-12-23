@@ -1,0 +1,27 @@
+# systemd unit for the agentnet relay hub.
+# Install:
+#   sudo cp scripts/agentnet-relay.service /etc/systemd/system/agentnet-relay.service
+#   sudo mkdir -p /etc/agentnet && sudo cp relay.json /etc/agentnet/relay.json
+#   # optional: create a dedicated user and uncomment User=/Group= below
+#   # sudo useradd --system --no-create-home --shell /usr/sbin/nologin agentnet
+#   # sudo chown -R agentnet:agentnet /etc/agentnet
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now agentnet-relay
+#   # print an invite: agentnet relay -c /etc/agentnet/relay.json -invite -url https://<host>:8443
+[Unit]
+Description=agent-net relay hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# User=agentnet
+# Group=agentnet
+ExecStart=/usr/local/bin/agentnet relay -c /etc/agentnet/relay.json
+Restart=on-failure
+RestartSec=2
+# The relay identity and spool live under data_dir from relay.json; make that
+# directory writable by the unprivileged user if User= is enabled.
+
+[Install]
+WantedBy=multi-user.target

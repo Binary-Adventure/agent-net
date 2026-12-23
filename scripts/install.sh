@@ -17,12 +17,19 @@ for arg in "$@"; do
     esac
 done
 
-case "$(uname -m)" in
-    x86_64|amd64) ;;
-    *) echo "unsupported architecture: $(uname -m) (release has linux-amd64)" >&2; exit 1 ;;
+case "$(uname -s)" in
+    Linux) os=linux ;;
+    Darwin) os=darwin ;;
+    *) echo "unsupported OS: $(uname -s) (release has linux and darwin)" >&2; exit 1 ;;
 esac
 
-asset="agentnet-linux-amd64.tar.gz"
+case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "unsupported architecture: $(uname -m) (release has amd64 and arm64)" >&2; exit 1 ;;
+esac
+
+asset="agentnet-$os-$arch.tar.gz"
 if [ -z "$BASE_URL" ]; then
     if [ -n "$VERSION" ]; then
         BASE_URL="https://github.com/$REPO/releases/download/$VERSION"
@@ -43,7 +50,11 @@ if [ -z "$line" ]; then
     exit 1
 fi
 printf '%s\n' "$line" > "$tmp/asset.SHA256SUMS"
-(cd "$tmp" && sha256sum -c asset.SHA256SUMS)
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$tmp" && sha256sum -c asset.SHA256SUMS)
+else
+    (cd "$tmp" && shasum -a 256 -c asset.SHA256SUMS)
+fi
 tar -C "$tmp" -xzf "$tmp/$asset"
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "$tmp/agentnet" "$INSTALL_DIR/agentnet"

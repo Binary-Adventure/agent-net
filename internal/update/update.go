@@ -76,17 +76,21 @@ func exeName(goos string) string {
 }
 
 func assetName(goos, goarch string) (string, error) {
-	if goarch != "amd64" {
-		return "", fmt.Errorf("unsupported architecture %s/%s (release has amd64 only)", goos, goarch)
-	}
 	switch goos {
 	case "windows":
-		return "agentnet-windows-amd64.zip", nil
+		if goarch == "amd64" {
+			return "agentnet-windows-amd64.zip", nil
+		}
 	case "linux":
-		return "agentnet-linux-amd64.tar.gz", nil
-	default:
-		return "", fmt.Errorf("unsupported OS %s (release has windows/linux)", goos)
+		if goarch == "amd64" || goarch == "arm64" {
+			return "agentnet-linux-" + goarch + ".tar.gz", nil
+		}
+	case "darwin":
+		if goarch == "amd64" || goarch == "arm64" {
+			return "agentnet-darwin-" + goarch + ".tar.gz", nil
+		}
 	}
+	return "", fmt.Errorf("unsupported platform %s/%s (release has windows/amd64, linux/amd64, linux/arm64, darwin/amd64, darwin/arm64)", goos, goarch)
 }
 
 func normalizeVersion(v string) string {

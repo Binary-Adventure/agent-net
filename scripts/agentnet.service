@@ -1,0 +1,25 @@
+# systemd unit for the agentnet node daemon.
+# Install:
+#   sudo cp scripts/agentnet.service /etc/systemd/system/agentnet.service
+#   sudo mkdir -p /etc/agentnet && sudo cp config.json /etc/agentnet/config.json
+#   # optional: create a dedicated user and uncomment User=/Group= below
+#   # sudo useradd --system --no-create-home --shell /usr/sbin/nologin agentnet
+#   # sudo chown -R agentnet:agentnet /etc/agentnet
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now agentnet
+[Unit]
+Description=agent-net node daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# User=agentnet
+# Group=agentnet
+ExecStart=/usr/local/bin/agentnet run -c /etc/agentnet/config.json
+Restart=on-failure
+RestartSec=2
+# Keep data_dir/config paths writable for the unprivileged user; adjust if config uses other paths.
+
+[Install]
+WantedBy=multi-user.target

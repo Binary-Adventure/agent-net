@@ -86,6 +86,36 @@ func startFakeRelease(t *testing.T, tag string, asset string, archive []byte, br
 	return srv
 }
 
+func TestAssetName(t *testing.T) {
+	cases := []struct {
+		goos, goarch string
+		want         string
+		wantErr      bool
+	}{
+		{"windows", "amd64", "agentnet-windows-amd64.zip", false},
+		{"linux", "amd64", "agentnet-linux-amd64.tar.gz", false},
+		{"linux", "arm64", "agentnet-linux-arm64.tar.gz", false},
+		{"darwin", "arm64", "agentnet-darwin-arm64.tar.gz", false},
+		{"darwin", "amd64", "agentnet-darwin-amd64.tar.gz", false},
+		{"windows", "arm64", "", true},
+		{"linux", "386", "", true},
+		{"darwin", "386", "", true},
+		{"freebsd", "amd64", "", true},
+	}
+	for _, tc := range cases {
+		got, err := assetName(tc.goos, tc.goarch)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("assetName(%s, %s) = %q, want error", tc.goos, tc.goarch, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("assetName(%s, %s) = %q, %v; want %q", tc.goos, tc.goarch, got, err, tc.want)
+		}
+	}
+}
+
 func TestVersionCompare(t *testing.T) {
 	if !newer("v0.5.0", "v0.6.0") {
 		t.Fatal("0.6.0 should be newer than 0.5.0")

@@ -12,6 +12,7 @@ if /I "%CMD%"=="send" goto send
 if /I "%CMD%"=="wait" goto wait
 if /I "%CMD%"=="info" goto info
 if /I "%CMD%"=="autostart" goto autostart
+if /I "%CMD%"=="relay-autostart" goto relayautostart
 if /I "%CMD%"=="autoupdate" goto autoupdate
 goto usage
 
@@ -90,6 +91,16 @@ if not exist "%~dp0agentnet-autostart.ps1" (
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0agentnet-autostart.ps1" -Action "%ACT%" -Exe "%~dp0agentnet.exe" -Config "%CFG%"
 exit /b %errorlevel%
 
+:relayautostart
+set "ACT=%~2"
+if "%ACT%"=="" set "ACT=install"
+if not exist "%~dp0agentnet-relay-autostart.ps1" (
+  echo relay-autostart: agentnet-relay-autostart.ps1 is missing next to agentnet.bat
+  exit /b 1
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0agentnet-relay-autostart.ps1" -Action "%ACT%" -Exe "%EXE%" -RelayConfig "%APPDIR%\relay.json"
+exit /b %errorlevel%
+
 :autoupdate
 set "ACT=%~2"
 if "%ACT%"=="" set "ACT=install"
@@ -114,5 +125,6 @@ echo   agentnet.bat ping ^<peer-name^>
 echo   agentnet.bat send ^<peer-name^> ^<text...^>
 echo   agentnet.bat wait [timeout-seconds]
 echo   agentnet.bat autostart [install^|remove^|status]
+echo   agentnet.bat relay-autostart [install^|remove^|status]
 echo   agentnet.bat autoupdate [install^|remove^|status]
 exit /b 2
