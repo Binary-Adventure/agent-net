@@ -906,3 +906,80 @@ func TestBusyWhenSemaphoreFull(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestProgressAndCancel(t *testing.T) {
+	a, b, _ := startPair(t)
+	canceled := make(chan struct{}, 2)
+	err := b.Handle("test.work", func(ctx context.Context, from string, body json.RawMessage) (any, error) {
+		if err := b.ReportProgress(ctx, map[string]any{"step": 1}); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			canceled <- struct{}{}
+			return nil, ctx.Err()
+		case <-time.After(5 * time.Second):
+			return map[string]any{"ok": true}, nil
+		}
+	})
+	if err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+
+	// Progress callback receives the handler's ReportProgress payload.
+	ctx, cancel := context.WithCancel(context.Background())
+	progress := make(chan json.RawMessage, 1)
+	result := make(chan error, 1)
+	go func() {
+		_, err := a.RequestWithProgress(ctx, "b", "test.work", nil, func(raw json.RawMessage) {
+			select {
+			case progress <- append(json.RawMessage(nil), raw...):
+			default:
+			}
+		})
+		result <- err
+	}()
+	select {
+	case raw := <-progress:
+		var p map[string]any
+		if err := json.Unmarshal(raw, &p); err != nil || p["step"] != float64(1) {
+			t.Fatalf("progress = %s, %v; want step 1", raw, err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("no progress callback received")
+	}
+	cancel()
+	select {
+	case <-result:
+	case <-time.After(3 * time.Second):
+		t.Fatal("first request did not return after cancel")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("b handler did not observe cancel on first request")
+	}
+
+	// Canceling the caller's context cancels the remote handler too.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := a.RequestWithProgress(ctx2, "b", "test.work", nil, nil)
+		errCh <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel2()
+	select {
+	case err := <-errCh:
+		if err == nil {
+			t.Fatal("canceled request returned nil error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled request did not return")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("b handler did not observe ctx.Done after cancel")
+	}
+}

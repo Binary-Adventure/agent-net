@@ -44,6 +44,8 @@ type Handler func(ctx context.Context, from string, body json.RawMessage) (any, 
 
 type envIDKey struct{}
 
+type envFromKey struct{}
+
 type Node struct {
 	cfg       *config.Config
 	inbox     *inbox.Store
@@ -82,6 +84,11 @@ type Node struct {
 	audit  *audit.Logger
 	seenMu sync.Mutex
 	seen   map[string]time.Time
+
+	inflightMu sync.Mutex
+	inflight   map[string]context.CancelFunc
+	progressMu sync.Mutex
+	progress   map[string]func(json.RawMessage)
 }
 
 func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
@@ -119,6 +126,8 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 		metrics:  metrics.New(),
 		audit:    audit.New(filepath.Join(cp.DataDir, "audit.log")),
 		seen:     map[string]time.Time{},
+		inflight: map[string]context.CancelFunc{},
+		progress: map[string]func(json.RawMessage){},
 	}
 	if ident != nil {
 		n.id = ident.ID
@@ -177,7 +186,80 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 	n.handlers["sessions.set_open"] = n.handleSessionsSetOpen
 	n.handlers["sessions.delete"] = n.handleSessionsDelete
 	n.handlers["xfer.blob"] = n.handleRelayBlob
+	n.handlers["sys.cancel"] = n.handleCancel
+	n.handlers["sys.progress"] = n.handleProgress
 	return n, nil
+}
+
+func (n *Node) handleCancel(ctx context.Context, from string, body json.RawMessage) (any, error) {
+	var a struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &a); err != nil {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "bad sys.cancel body: "+err.Error())
+	}
+	n.inflightMu.Lock()
+	cancel := n.inflight[a.ID]
+	n.inflightMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return nil, nil
+}
+
+func (n *Node) handleProgress(ctx context.Context, from string, body json.RawMessage) (any, error) {
+	var a struct {
+		RequestID string          `json:"request_id"`
+		Data      json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &a); err != nil {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "bad sys.progress body: "+err.Error())
+	}
+	n.deliverProgress(a.RequestID, a.Data)
+	return nil, nil
+}
+
+func (n *Node) registerInflight(id string, cancel context.CancelFunc) {
+	n.inflightMu.Lock()
+	if n.inflight == nil {
+		n.inflight = map[string]context.CancelFunc{}
+	}
+	n.inflight[id] = cancel
+	n.inflightMu.Unlock()
+}
+
+func (n *Node) unregisterInflight(id string) {
+	n.inflightMu.Lock()
+	delete(n.inflight, id)
+	n.inflightMu.Unlock()
+}
+
+func (n *Node) deliverProgress(requestID string, data json.RawMessage) {
+	n.progressMu.Lock()
+	cb := n.progress[requestID]
+	n.progressMu.Unlock()
+	if cb != nil {
+		cb(append(json.RawMessage(nil), data...))
+	}
+}
+
+// ReportProgress sends best-effort progress for the request envelope in ctx.
+func (n *Node) ReportProgress(ctx context.Context, data any) error {
+	id, _ := ctx.Value(envIDKey{}).(string)
+	from, _ := ctx.Value(envFromKey{}).(string)
+	if id == "" || from == "" {
+		return nil
+	}
+	var payload any
+	if data != nil {
+		raw, err := encodeBody(data)
+		if err != nil {
+			return err
+		}
+		payload = raw
+	}
+	body := map[string]any{"request_id": id, "data": payload}
+	return n.emit(ctx, envelope.NewID(), from, "sys.progress", body)
 }
 
 func (n *Node) handleRelayBlob(ctx context.Context, from string, body json.RawMessage) (any, error) {
@@ -411,45 +493,59 @@ func (n *Node) handleRelayEnvelope(ctx context.Context, raw json.RawMessage) (bo
 		n.markSeen(env.ID)
 		return true, env.ID
 	case envelope.TypeRequest:
-		res, err := n.executeEnvelope(ctx, env)
-		resp := envelope.Envelope{
-			V:       1,
-			ID:      envelope.NewID(),
-			Type:    envelope.TypeResponse,
-			From:    n.id,
-			To:      env.From,
-			Method:  env.Method,
-			ReplyTo: env.ID,
-			TS:      time.Now().UTC(),
-		}
-		if err != nil {
-			resp.Error = envelope.AsError(err)
-		} else if res != nil {
-			b, merr := json.Marshal(res)
-			if merr != nil {
-				resp.Error = envelope.NewError(envelope.CodeInternal, "encode result: "+merr.Error())
-			} else {
-				resp.Body = b
-			}
-		}
-		if n.ident != nil {
-			if err := identity.SignEnvelope(n.ident, &resp); err != nil {
-				n.log.Warn("relay response sign failed", "to", env.From, "err", err)
-				return false, env.ID
-			}
-		}
-		rawResp, merr := json.Marshal(resp)
-		if merr != nil {
-			return false, env.ID
-		}
-		sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err = n.netSend(sctx, rawResp)
-		cancel()
-		if err != nil {
-			n.log.Warn("relay response send failed", "to", env.From, "err", err)
-			return false, env.ID
-		}
+		// Run asynchronously so the poll loop keeps receiving sys.cancel and
+		// sys.progress events while the handler works. The request is acked
+		// immediately; the response is sent separately once it finishes.
 		n.markSeen(env.ID)
+		reqCtx, cancel := context.WithCancel(ctx)
+		n.registerInflight(env.ID, cancel)
+		reqEnv := env
+		n.bgWG.Add(1)
+		go func() {
+			defer n.bgWG.Done()
+			defer func() {
+				n.unregisterInflight(reqEnv.ID)
+				cancel()
+			}()
+			res, err := n.executeEnvelope(reqCtx, reqEnv)
+			resp := envelope.Envelope{
+				V:       1,
+				ID:      envelope.NewID(),
+				Type:    envelope.TypeResponse,
+				From:    n.id,
+				To:      reqEnv.From,
+				Method:  reqEnv.Method,
+				ReplyTo: reqEnv.ID,
+				TS:      time.Now().UTC(),
+			}
+			if err != nil {
+				resp.Error = envelope.AsError(err)
+			} else if res != nil {
+				b, merr := json.Marshal(res)
+				if merr != nil {
+					resp.Error = envelope.NewError(envelope.CodeInternal, "encode result: "+merr.Error())
+				} else {
+					resp.Body = b
+				}
+			}
+			if n.ident != nil {
+				if err := identity.SignEnvelope(n.ident, &resp); err != nil {
+					n.log.Warn("relay response sign failed", "to", reqEnv.From, "err", err)
+					return
+				}
+			}
+			rawResp, merr := json.Marshal(resp)
+			if merr != nil {
+				n.log.Warn("relay response encode failed", "to", reqEnv.From, "err", merr)
+				return
+			}
+			sctx, cancelSend := context.WithTimeout(ctx, 15*time.Second)
+			err = n.netSend(sctx, rawResp)
+			cancelSend()
+			if err != nil {
+				n.log.Warn("relay response send failed", "to", reqEnv.From, "err", err)
+			}
+		}()
 		return true, env.ID
 	default:
 		return true, env.ID
@@ -1159,6 +1255,16 @@ func (n *Node) emit(ctx context.Context, id, to, method string, body any) error 
 }
 
 func (n *Node) Request(ctx context.Context, to, method string, body any) (json.RawMessage, error) {
+	return n.requestWithProgress(ctx, to, method, body, nil)
+}
+
+// RequestWithProgress is Request with a callback for sys.progress events sent
+// by the handler while the request is running.
+func (n *Node) RequestWithProgress(ctx context.Context, to, method string, body any, onProgress func(json.RawMessage)) (json.RawMessage, error) {
+	return n.requestWithProgress(ctx, to, method, body, onProgress)
+}
+
+func (n *Node) requestWithProgress(ctx context.Context, to, method string, body any, onProgress func(json.RawMessage)) (json.RawMessage, error) {
 	peer, ok := n.Resolve(to)
 	if !ok {
 		return nil, envelope.NewError(envelope.CodeBadRequest, "unknown peer: "+to)
@@ -1177,6 +1283,19 @@ func (n *Node) Request(ctx context.Context, to, method string, body any) (json.R
 		TS:        time.Now().UTC(),
 		TimeoutMS: timeoutMS(ctx),
 		Body:      rawBody,
+	}
+	if onProgress != nil {
+		n.progressMu.Lock()
+		if n.progress == nil {
+			n.progress = map[string]func(json.RawMessage){}
+		}
+		n.progress[env.ID] = onProgress
+		n.progressMu.Unlock()
+		defer func() {
+			n.progressMu.Lock()
+			delete(n.progress, env.ID)
+			n.progressMu.Unlock()
+		}()
 	}
 	if n.ident != nil {
 		if err := identity.SignEnvelope(n.ident, &env); err != nil {
@@ -1247,6 +1366,12 @@ func (n *Node) requestNetwork(ctx context.Context, env envelope.Envelope) (json.
 	case <-waitCtx.Done():
 		if errors.Is(waitCtx.Err(), context.DeadlineExceeded) {
 			return nil, envelope.NewError(envelope.CodeTimeout, "relay request timeout")
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			// Parent canceled, not the request deadline: ask the peer to stop.
+			cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = n.emit(cctx, envelope.NewID(), env.To, "sys.cancel", map[string]string{"id": env.ID})
+			ccancel()
 		}
 		return nil, waitCtx.Err()
 	}
@@ -1407,7 +1532,15 @@ func (n *Node) handleMsg(w http.ResponseWriter, r *http.Request) {
 		n.writeHandlerError(w, env, envelope.NewError(envelope.CodeConflict, "duplicate envelope id"))
 		return
 	}
-	res, err := n.executeEnvelope(r.Context(), env)
+	execCtx := r.Context()
+	if env.Type == envelope.TypeRequest {
+		reqCtx, cancel := context.WithCancel(execCtx)
+		defer cancel()
+		execCtx = reqCtx
+		n.registerInflight(env.ID, cancel)
+		defer n.unregisterInflight(env.ID)
+	}
+	res, err := n.executeEnvelope(execCtx, env)
 	if err != nil {
 		n.writeHandlerError(w, env, envelope.AsError(err))
 		return
@@ -1462,6 +1595,7 @@ func (n *Node) executeEnvelope(parent context.Context, env envelope.Envelope) (a
 	ctx, cancel := context.WithTimeout(parent, time.Duration(timeout)*time.Millisecond)
 	defer cancel()
 	ctx = context.WithValue(ctx, envIDKey{}, env.ID)
+	ctx = context.WithValue(ctx, envFromKey{}, env.From)
 	return invoke(h, ctx, env.From, env.Body)
 }
 
