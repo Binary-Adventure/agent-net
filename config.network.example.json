@@ -13,7 +13,8 @@
     "relay_url": "https://relay.example.net:8443",
     "relay_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa",
     "network_token": "replace-with-relay-network-token",
-    "poll_wait_s": 25
+    "poll_wait_s": 25,
+    "fallbacks": []
   },
   "wait_max_s": 120,
   "peers": []

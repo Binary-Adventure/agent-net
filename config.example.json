@@ -9,6 +9,18 @@
   "opencode_cmd": "C:\\Users\\you\\AppData\\Roaming\\npm\\opencode.cmd",
   "workspace_dir": "C:\\Users\\you\\workspace",
   "sessions_file": "sessions.json",
+  "wake_mode": "shell",
+  "wake_rules": [],
+  "session_name_template": "",
+  "update": {
+    "check_interval_hours": 6,
+    "channel": "stable",
+    "public_key": ""
+  },
+  "require_signatures": false,
+  "allow_peers": [],
+  "deny_peers": [],
+  "groups": {},
   "wait_max_s": 120,
   "peers": [
     {

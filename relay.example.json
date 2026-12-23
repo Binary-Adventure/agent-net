@@ -3,6 +3,8 @@
   "data_dir": "relay-data",
   "identity_dir": "relay-data/identity",
   "network_token": "replace-with-long-random-secret",
+  "previous_tokens": [],
+  "require_signatures": false,
   "public_url": "https://203.0.113.10:8443",
   "message_ttl_hours": 168,
   "max_envelopes_per_node": 500,
