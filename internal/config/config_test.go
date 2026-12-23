@@ -28,6 +28,48 @@ func TestValidate(t *testing.T) {
 		t.Fatalf("valid config rejected: %v", err)
 	}
 
+	// IPv6 loopback listen and local_api are accepted.
+	v6 := base()
+	v6.Listen = "[::1]:7420"
+	v6.LocalAPI = "[::1]:7422"
+	if err := v6.Validate(); err != nil {
+		t.Fatalf("IPv6 loopback config rejected: %v", err)
+	}
+
+	// Valid relay fallback entries are accepted.
+	fb := base()
+	fb.Network = &NetworkConfig{
+		RelayURL:     "https://relay1:8443",
+		RelayID:      testPeerID,
+		NetworkToken: "t",
+		Fallbacks: []RelayFallback{
+			{RelayURL: "https://relay2:8443", RelayID: "bbbbbbbbbbbbbbbbbbbbbbbbbb"},
+			{RelayURL: "https://[2001:db8::1]:8443", RelayID: "cccccccccccccccccccccccccc"},
+		},
+	}
+	if err := fb.Validate(); err != nil {
+		t.Fatalf("valid relay fallback config rejected: %v", err)
+	}
+	for name, bad := range map[string]RelayFallback{
+		"http fallback url":     {RelayURL: "http://relay2:8443", RelayID: testPeerID},
+		"fallback missing host": {RelayURL: "https://", RelayID: testPeerID},
+		"fallback url garbage":  {RelayURL: "://bad", RelayID: testPeerID},
+		"short fallback id":     {RelayURL: "https://relay2:8443", RelayID: "short"},
+		"uppercase fallback id": {RelayURL: "https://relay2:8443", RelayID: "BBBBBBBBBBBBBBBBBBBBBBBBBB"},
+		"missing fallback id":   {RelayURL: "https://relay2:8443"},
+	} {
+		c := base()
+		c.Network = &NetworkConfig{
+			RelayURL:     "https://relay1:8443",
+			RelayID:      testPeerID,
+			NetworkToken: "t",
+			Fallbacks:    []RelayFallback{bad},
+		}
+		if err := c.Validate(); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+
 	// LAN listen and peer with a valid ID are syntactically valid; TLS is
 	// enforced in node.New.
 	lan := base()

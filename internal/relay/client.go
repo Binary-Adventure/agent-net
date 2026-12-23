@@ -12,41 +12,72 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Binary-Adventure/agent-net/internal/config"
 	"github.com/Binary-Adventure/agent-net/internal/envelope"
 )
 
-type Client struct {
+type endpoint struct {
 	baseURL string
 	relayID string
-	token   string
-	nodeID  string
 	hc      *http.Client
+}
+
+type Client struct {
+	token     string
+	nodeID    string
+	endpoints []endpoint
+	mu        sync.Mutex
+	active    int
+}
+
+func newEndpoint(relayURL, relayID string) (endpoint, error) {
+	u, err := url.Parse(relayURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		return endpoint{}, fmt.Errorf("network.relay_url must be an https:// URL")
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	tr.TLSClientConfig = PinnedTLSConfig(relayID)
+	tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+	tr.ForceAttemptHTTP2 = true
+	tr.MaxIdleConnsPerHost = 8
+	return endpoint{
+		baseURL: strings.TrimRight(relayURL, "/"),
+		relayID: relayID,
+		hc:      &http.Client{Transport: tr},
+	}, nil
 }
 
 func NewClient(cfg *config.NetworkConfig, nodeID string) (*Client, error) {
 	if cfg == nil {
 		return nil, errors.New("nil network config")
 	}
-	u, err := url.Parse(cfg.RelayURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return nil, fmt.Errorf("network.relay_url must be an https:// URL")
+	primary, err := newEndpoint(cfg.RelayURL, cfg.RelayID)
+	if err != nil {
+		return nil, err
 	}
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = nil
-	tr.TLSClientConfig = PinnedTLSConfig(cfg.RelayID)
-	tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
-	tr.ForceAttemptHTTP2 = true
-	tr.MaxIdleConnsPerHost = 8
+	endpoints := []endpoint{primary}
+	for i, fb := range cfg.Fallbacks {
+		ep, err := newEndpoint(fb.RelayURL, fb.RelayID)
+		if err != nil {
+			return nil, fmt.Errorf("network.fallbacks[%d]: %w", i, err)
+		}
+		endpoints = append(endpoints, ep)
+	}
 	return &Client{
-		baseURL: strings.TrimRight(cfg.RelayURL, "/"),
-		relayID: cfg.RelayID,
-		token:   cfg.NetworkToken,
-		nodeID:  nodeID,
-		hc:      &http.Client{Transport: tr},
+		token:     cfg.NetworkToken,
+		nodeID:    nodeID,
+		endpoints: endpoints,
 	}, nil
+}
+
+func (c *Client) currentEndpoint() endpoint {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.endpoints[c.active]
 }
 
 type relayAPIError struct {
@@ -60,9 +91,8 @@ func (e *relayAPIError) Error() string {
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
-	var rdr io.Reader
+	var data []byte
 	if body != nil {
-		var data []byte
 		switch b := body.(type) {
 		case json.RawMessage:
 			data = b
@@ -75,31 +105,63 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 				return err
 			}
 		}
-		rdr = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, rdr)
-	if err != nil {
-		return err
-	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	if c.nodeID != "" {
-		req.Header.Set("X-Agentnet-Node", c.nodeID)
-	}
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
-			return envelope.NewError(envelope.CodeTimeout, err.Error())
+	c.mu.Lock()
+	start := c.active
+	c.mu.Unlock()
+	var lastErr error
+	for i := range c.endpoints {
+		idx := (start + i) % len(c.endpoints)
+		ep := c.endpoints[idx]
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(data)
 		}
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return ctx.Err()
+		req, err := http.NewRequestWithContext(ctx, method, ep.baseURL+path, rdr)
+		if err != nil {
+			return err
 		}
-		return envelope.NewError(envelope.CodeInternal, "relay request: "+err.Error())
+		if c.token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		if c.nodeID != "" {
+			req.Header.Set("X-Agentnet-Node", c.nodeID)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := ep.hc.Do(req)
+		if err != nil {
+			if mapped := mapTransportError(ctx, err); mapped != nil {
+				return mapped
+			}
+			lastErr = err
+			continue
+		}
+		if idx != start {
+			c.mu.Lock()
+			c.active = idx
+			c.mu.Unlock()
+		}
+		return c.handleResponse(resp, out)
 	}
+	if mapped := mapTransportError(ctx, lastErr); mapped != nil {
+		return mapped
+	}
+	return envelope.NewError(envelope.CodeInternal, "relay request: "+lastErr.Error())
+}
+
+func mapTransportError(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return envelope.NewError(envelope.CodeTimeout, err.Error())
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (c *Client) handleResponse(resp *http.Response, out any) error {
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*envelope.MaxSize))
 	if err != nil {
@@ -227,8 +289,8 @@ func (e *OffsetConflictError) Error() string {
 	return fmt.Sprintf("relay blob offset conflict: current offset %d", e.Offset)
 }
 
-func (c *Client) authReq(ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+func (c *Client) authReq(ep endpoint, ctx context.Context, method, path string, body io.Reader) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, ep.baseURL+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -243,14 +305,15 @@ func (c *Client) authReq(ctx context.Context, method, path string, body io.Reade
 // mismatch it returns *OffsetConflictError with the receiver's current offset.
 func (c *Client) PutBlob(ctx context.Context, tid string, offset, totalSize int64, body io.Reader) error {
 	path := "/v1/relay/blob/" + url.PathEscape(tid)
-	req, err := c.authReq(ctx, http.MethodPut, path, body)
+	ep := c.currentEndpoint()
+	req, err := c.authReq(ep, ctx, http.MethodPut, path, body)
 	if err != nil {
 		return err
 	}
 	req.ContentLength = totalSize - offset
 	req.Header.Set("X-Offset", strconv.FormatInt(offset, 10))
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := c.hc.Do(req)
+	resp, err := ep.hc.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
 			return envelope.NewError(envelope.CodeTimeout, err.Error())
@@ -300,12 +363,13 @@ func parseBlobError(status int, data []byte) error {
 // GetBlob opens blob tid starting at offset; caller closes the body.
 func (c *Client) GetBlob(ctx context.Context, tid string, offset int64) (io.ReadCloser, int64, error) {
 	path := "/v1/relay/blob/" + url.PathEscape(tid)
-	req, err := c.authReq(ctx, http.MethodGet, path, nil)
+	ep := c.currentEndpoint()
+	req, err := c.authReq(ep, ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, 0, err
 	}
 	req.Header.Set("X-Offset", strconv.FormatInt(offset, 10))
-	resp, err := c.hc.Do(req)
+	resp, err := ep.hc.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, 0, ctx.Err()
@@ -322,11 +386,12 @@ func (c *Client) GetBlob(ctx context.Context, tid string, offset int64) (io.Read
 
 func (c *Client) DeleteBlob(ctx context.Context, tid string) error {
 	path := "/v1/relay/blob/" + url.PathEscape(tid)
-	req, err := c.authReq(ctx, http.MethodDelete, path, nil)
+	ep := c.currentEndpoint()
+	req, err := c.authReq(ep, ctx, http.MethodDelete, path, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := c.hc.Do(req)
+	resp, err := ep.hc.Do(req)
 	if err != nil {
 		return envelope.NewError(envelope.CodeInternal, "relay blob delete: "+err.Error())
 	}

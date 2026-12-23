@@ -22,11 +22,17 @@ type Peer struct {
 	Addr string `json:"addr"`
 }
 
+type RelayFallback struct {
+	RelayURL string `json:"relay_url"`
+	RelayID  string `json:"relay_id"`
+}
+
 type NetworkConfig struct {
-	RelayURL     string `json:"relay_url"`
-	RelayID      string `json:"relay_id"`
-	NetworkToken string `json:"network_token"`
-	PollWaitS    int    `json:"poll_wait_s,omitempty"`
+	RelayURL     string          `json:"relay_url"`
+	RelayID      string          `json:"relay_id"`
+	Fallbacks    []RelayFallback `json:"fallbacks,omitempty"`
+	NetworkToken string          `json:"network_token"`
+	PollWaitS    int             `json:"poll_wait_s,omitempty"`
 }
 
 type UpdateConfig struct {
@@ -148,6 +154,15 @@ func (c *Config) Validate() error {
 		}
 		if !identity.ValidID(c.Network.RelayID) {
 			return fmt.Errorf("config: network.relay_id must be a 26-character relay id")
+		}
+		for i, fb := range c.Network.Fallbacks {
+			fu, err := url.Parse(fb.RelayURL)
+			if err != nil || fu.Scheme != "https" || fu.Host == "" {
+				return fmt.Errorf("config: network.fallbacks[%d].relay_url must be an https:// URL", i)
+			}
+			if !identity.ValidID(fb.RelayID) {
+				return fmt.Errorf("config: network.fallbacks[%d].relay_id must be a 26-character relay id", i)
+			}
 		}
 		if strings.TrimSpace(c.Network.NetworkToken) == "" {
 			return fmt.Errorf("config: network.network_token is required")
