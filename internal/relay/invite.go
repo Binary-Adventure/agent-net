@@ -1,12 +1,15 @@
 package relay
 
 import (
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/Binary-Adventure/agent-net/internal/identity"
 )
@@ -19,6 +22,18 @@ type Invite struct {
 	RelayID      string `json:"relay_id"`
 	NetworkToken string `json:"network_token"`
 	Name         string `json:"name,omitempty"`
+	ExpiresAt    int64  `json:"expires_at,omitempty"`
+	OneTime      bool   `json:"one_time,omitempty"`
+	ID           string `json:"id,omitempty"`
+}
+
+// NewInviteID returns a random 32-hex id for one-time invites.
+func NewInviteID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 func (inv Invite) Validate() error {
@@ -34,6 +49,15 @@ func (inv Invite) Validate() error {
 	}
 	if strings.TrimSpace(inv.NetworkToken) == "" {
 		return errors.New("invite network_token is empty")
+	}
+	if inv.ExpiresAt < 0 {
+		return errors.New("invite expires_at must not be negative")
+	}
+	if inv.ID != "" && !validHexID(inv.ID) {
+		return errors.New("invite id must be 32 lowercase hex characters")
+	}
+	if inv.OneTime && inv.ID == "" {
+		return errors.New("one-time invite requires an id")
 	}
 	return nil
 }
@@ -67,6 +91,9 @@ func ParseInvite(code string) (Invite, error) {
 	}
 	if err := inv.Validate(); err != nil {
 		return Invite{}, err
+	}
+	if inv.ExpiresAt > 0 && time.Now().Unix() > inv.ExpiresAt {
+		return Invite{}, errors.New("invite expired")
 	}
 	return inv, nil
 }

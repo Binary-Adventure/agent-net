@@ -38,18 +38,20 @@ const (
 )
 
 type Config struct {
-	Listen              string `json:"listen"`
-	DataDir             string `json:"data_dir"`
-	IdentityDir         string `json:"identity_dir,omitempty"`
-	NetworkToken        string `json:"network_token"`
-	PublicURL           string `json:"public_url,omitempty"`
-	MessageTTLHours     int    `json:"message_ttl_hours,omitempty"`
-	MaxEnvelopesPerNode int    `json:"max_envelopes_per_node,omitempty"`
-	MaxEnvelopeBytes    int    `json:"max_envelope_bytes,omitempty"`
-	PollWaitMaxS        int    `json:"poll_wait_max_s,omitempty"`
-	MaxBlobBytes        int64  `json:"max_blob_bytes,omitempty"`
-	MaxBlobStorageBytes int64  `json:"max_blob_storage_bytes,omitempty"`
-	BlobTTLHours        int    `json:"blob_ttl_hours,omitempty"`
+	Listen              string   `json:"listen"`
+	DataDir             string   `json:"data_dir"`
+	IdentityDir         string   `json:"identity_dir,omitempty"`
+	NetworkToken        string   `json:"network_token"`
+	PublicURL           string   `json:"public_url,omitempty"`
+	MessageTTLHours     int      `json:"message_ttl_hours,omitempty"`
+	MaxEnvelopesPerNode int      `json:"max_envelopes_per_node,omitempty"`
+	MaxEnvelopeBytes    int      `json:"max_envelope_bytes,omitempty"`
+	PollWaitMaxS        int      `json:"poll_wait_max_s,omitempty"`
+	MaxBlobBytes        int64    `json:"max_blob_bytes,omitempty"`
+	MaxBlobStorageBytes int64    `json:"max_blob_storage_bytes,omitempty"`
+	BlobTTLHours        int      `json:"blob_ttl_hours,omitempty"`
+	RequireSignatures   bool     `json:"require_signatures,omitempty"`
+	PreviousTokens      []string `json:"previous_tokens,omitempty"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -111,6 +113,11 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.NetworkToken) == "" {
 		return errors.New("relay config: network_token is required")
 	}
+	for _, tok := range c.PreviousTokens {
+		if strings.TrimSpace(tok) == "" {
+			return errors.New("relay config: previous_tokens must not contain empty tokens")
+		}
+	}
 	if c.PublicURL != "" {
 		u, err := url.Parse(c.PublicURL)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
@@ -159,6 +166,10 @@ type Server struct {
 	mu          sync.Mutex
 	nodeInfo    map[string]NodeInfo
 	nodeWaiters map[string]chan struct{}
+
+	invitesPath string
+	invitesMu   sync.Mutex
+	invites     map[string]InviteRecord
 
 	srv       *http.Server
 	ln        net.Listener
@@ -211,10 +222,13 @@ func NewServer(cfg *Config, logger *slog.Logger) (*Server, error) {
 		tlsConf:     &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
 		nodeInfo:    map[string]NodeInfo{},
 		nodeWaiters: map[string]chan struct{}{},
+		invitesPath: filepath.Join(cp.DataDir, "invites.json"),
+		invites:     map[string]InviteRecord{},
 		ctx:         ctx,
 		cancel:      cancel,
 	}
 	s.loadNodes()
+	s.loadInvites()
 	s.cleanupExpired()
 	return s, nil
 }
@@ -575,8 +589,16 @@ func (s *Server) Close() {
 }
 
 func (s *Server) authed(r *http.Request) bool {
-	got := r.Header.Get("Authorization")
-	return subtle.ConstantTimeCompare([]byte(got), []byte("Bearer "+s.cfg.NetworkToken)) == 1
+	got := []byte(r.Header.Get("Authorization"))
+	if subtle.ConstantTimeCompare(got, []byte("Bearer "+s.cfg.NetworkToken)) == 1 {
+		return true
+	}
+	for _, tok := range s.cfg.PreviousTokens {
+		if subtle.ConstantTimeCompare(got, []byte("Bearer "+tok)) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // gzipJSON compresses relay JSON responses when the client accepts gzip.
@@ -628,8 +650,9 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var a struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
+		ID       string `json:"id"`
+		Name     string `json:"name"`
+		InviteID string `json:"invite_id,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&a); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
@@ -643,6 +666,12 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 	if a.Name == "" || len(a.Name) > 64 || strings.ContainsAny(a.Name, "\r\n") {
 		writeErr(w, http.StatusBadRequest, "bad_request", "invalid node name")
 		return
+	}
+	if a.InviteID != "" {
+		if err := s.consumeInvite(a.InviteID); err != nil {
+			writeErr(w, http.StatusForbidden, "unauthorized", err.Error())
+			return
+		}
 	}
 	s.mu.Lock()
 	s.nodeInfo[a.ID] = NodeInfo{ID: a.ID, Name: a.Name, LastSeen: s.now().UTC()}
@@ -709,6 +738,20 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	headerNode := strings.TrimSpace(r.Header.Get("X-Agentnet-Node"))
 	if headerNode != "" && headerNode != env.From {
 		writeErr(w, http.StatusBadRequest, "bad_request", "from does not match X-Agentnet-Node")
+		return
+	}
+	var full envelope.Envelope
+	if err := json.Unmarshal(body, &full); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad_request", "invalid envelope JSON")
+		return
+	}
+	if full.Cert != "" || full.Sig != "" {
+		if err := identity.VerifyEnvelope(&full); err != nil {
+			writeErr(w, http.StatusForbidden, "unauthorized", "invalid envelope signature")
+			return
+		}
+	} else if s.cfg.RequireSignatures {
+		writeErr(w, http.StatusForbidden, "unauthorized", "signature required")
 		return
 	}
 	targets := []string{}

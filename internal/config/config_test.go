@@ -64,6 +64,10 @@ func TestValidate(t *testing.T) {
 		{"relay poll wait too big", func(c *Config) {
 			c.Network = &NetworkConfig{RelayURL: "https://relay:8443", RelayID: testPeerID, NetworkToken: "t", PollWaitS: 60}
 		}},
+		{"empty allow peer", func(c *Config) { c.AllowPeers = []string{""} }},
+		{"allow peer with space", func(c *Config) { c.AllowPeers = []string{"a b"} }},
+		{"deny peer with control char", func(c *Config) { c.DenyPeers = []string{"a\nb"} }},
+		{"empty deny peer", func(c *Config) { c.DenyPeers = []string{""} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

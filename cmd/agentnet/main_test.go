@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Binary-Adventure/agent-net/internal/config"
 	"github.com/Binary-Adventure/agent-net/internal/identity"
@@ -119,5 +121,47 @@ func TestRelayInviteCommand(t *testing.T) {
 	}
 	if rc := cmdRelay([]string{"-c", cfgPath, "-invite"}); rc != 0 {
 		t.Fatalf("cmdRelay -invite exit = %d", rc)
+	}
+}
+
+func captureStdout(t *testing.T, fn func() int) (string, int) {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	code := fn()
+	w.Close()
+	os.Stdout = old
+	data, _ := io.ReadAll(r)
+	r.Close()
+	return string(data), code
+}
+
+func TestRelayInviteOneTimeFlag(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	cfgPath := filepath.Join(dir, "relay.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"listen":"127.0.0.1:0","data_dir":"`+filepath.ToSlash(dataDir)+`","network_token":"tok","public_url":"https://203.0.113.5:8443"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, rc := captureStdout(t, func() int {
+		return cmdRelay([]string{"-c", cfgPath, "-invite", "-one-time", "-ttl-hours", "1"})
+	})
+	if rc != 0 {
+		t.Fatalf("cmdRelay -invite -one-time exit = %d", rc)
+	}
+	inv, err := relay.ParseInvite(strings.TrimSpace(out))
+	if err != nil {
+		t.Fatalf("ParseInvite(%q): %v", out, err)
+	}
+	if !inv.OneTime || len(inv.ID) != 32 || inv.ExpiresAt <= time.Now().Unix() {
+		t.Fatalf("one-time invite = %+v", inv)
+	}
+	records, err := os.ReadFile(filepath.Join(dataDir, "invites.json"))
+	if err != nil || !strings.Contains(string(records), inv.ID) {
+		t.Fatalf("invites.json = %q, %v; want id %s", records, err, inv.ID)
 	}
 }

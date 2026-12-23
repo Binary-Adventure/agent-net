@@ -133,6 +133,8 @@ type Envelope struct {
 	TimeoutMS int             `json:"timeout_ms,omitempty"`
 	Body      json.RawMessage `json:"body,omitempty"`
 	Error     *Error          `json:"error,omitempty"`
+	Cert      string          `json:"cert,omitempty"`
+	Sig       string          `json:"sig,omitempty"`
 }
 
 var (
@@ -167,6 +169,9 @@ func (e *Envelope) Validate() error {
 	}
 	if e.TimeoutMS < 0 || e.TimeoutMS > MaxTimeoutMS {
 		return NewError(CodeBadRequest, "invalid timeout_ms")
+	}
+	if (e.Cert == "") != (e.Sig == "") {
+		return NewError(CodeBadRequest, "cert and sig must be set together")
 	}
 	if e.Type == TypeResponse {
 		if !idRe.MatchString(e.ReplyTo) {

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Binary-Adventure/agent-net/internal/audit"
 	"github.com/Binary-Adventure/agent-net/internal/config"
 	"github.com/Binary-Adventure/agent-net/internal/envelope"
 	"github.com/Binary-Adventure/agent-net/internal/identity"
@@ -77,6 +78,10 @@ type Node struct {
 	apiSrv    *http.Server
 	closed    chan struct{}
 	closeOnce sync.Once
+
+	audit  *audit.Logger
+	seenMu sync.Mutex
+	seen   map[string]time.Time
 }
 
 func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
@@ -112,6 +117,8 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 		handlers: map[string]Handler{},
 		closed:   make(chan struct{}),
 		metrics:  metrics.New(),
+		audit:    audit.New(filepath.Join(cp.DataDir, "audit.log")),
+		seen:     map[string]time.Time{},
 	}
 	if ident != nil {
 		n.id = ident.ID
@@ -367,7 +374,24 @@ func (n *Node) handleRelayEnvelope(ctx context.Context, raw json.RawMessage) (bo
 	if env.Validate() != nil {
 		return true, ""
 	}
+	if env.Cert != "" || env.Sig != "" {
+		if err := identity.VerifyEnvelope(&env); err != nil {
+			n.log.Warn("relay invalid envelope signature", "from", env.From, "id", env.ID, "err", err)
+			return true, env.ID
+		}
+	} else if n.cfg.RequireSignatures {
+		n.log.Warn("relay unsigned envelope rejected", "from", env.From, "id", env.ID)
+		return true, env.ID
+	}
 	if env.To != n.id || env.From == n.id || !identity.ValidID(env.From) {
+		return true, env.ID
+	}
+	if !n.peerAllowed(env.From, n.PeerName(env.From)) {
+		n.log.Warn("relay envelope from disallowed peer", "from", env.From, "id", env.ID)
+		return true, env.ID
+	}
+	if env.Type != envelope.TypeResponse && n.seenBefore(env.ID) {
+		n.log.Warn("relay duplicate envelope dropped", "from", env.From, "id", env.ID)
 		return true, env.ID
 	}
 	switch env.Type {
@@ -384,6 +408,7 @@ func (n *Node) handleRelayEnvelope(ctx context.Context, raw json.RawMessage) (bo
 			}
 			n.log.Warn("relay event rejected", "from", env.From, "method", env.Method, "err", e.Error())
 		}
+		n.markSeen(env.ID)
 		return true, env.ID
 	case envelope.TypeRequest:
 		res, err := n.executeEnvelope(ctx, env)
@@ -407,6 +432,12 @@ func (n *Node) handleRelayEnvelope(ctx context.Context, raw json.RawMessage) (bo
 				resp.Body = b
 			}
 		}
+		if n.ident != nil {
+			if err := identity.SignEnvelope(n.ident, &resp); err != nil {
+				n.log.Warn("relay response sign failed", "to", env.From, "err", err)
+				return false, env.ID
+			}
+		}
 		rawResp, merr := json.Marshal(resp)
 		if merr != nil {
 			return false, env.ID
@@ -418,6 +449,7 @@ func (n *Node) handleRelayEnvelope(ctx context.Context, raw json.RawMessage) (bo
 			n.log.Warn("relay response send failed", "to", env.From, "err", err)
 			return false, env.ID
 		}
+		n.markSeen(env.ID)
 		return true, env.ID
 	default:
 		return true, env.ID
@@ -590,8 +622,10 @@ func (n *Node) handleAgentMsg(ctx context.Context, from string, body json.RawMes
 	err := n.inbox.Deliver(m.Mailbox, msg)
 	n.metrics.Observe("inbox.deliver.duration_ms", time.Since(deliverStart))
 	if err != nil {
+		n.audit.Log(audit.Event{Event: "receive", From: from, To: n.id, ID: envID, Thread: thread, Kind: m.Kind, Status: "error", Detail: err.Error()})
 		return nil, envelope.NewError(envelope.CodeInternal, err.Error())
 	}
+	n.audit.Log(audit.Event{Event: "receive", From: from, To: n.id, ID: envID, Thread: thread, Kind: m.Kind, Status: "ok"})
 	n.metrics.Inc("messages_received")
 	n.log.Info("agent.msg received", "id", msg.ID, "from", from, "kind", msg.Kind, "thread", msg.Thread, "mailbox", m.Mailbox, "session", m.Session, "text", msg.Text)
 	n.sessions.Notify(sessions.WakeInput{
@@ -774,6 +808,11 @@ func (n *Node) RelaySend(ctx context.Context, peer config.Peer, offer xfer.Offer
 		TS:        time.Now().UTC(),
 		TimeoutMS: envelope.DefaultTimeoutMS,
 		Body:      body,
+	}
+	if n.ident != nil {
+		if err := identity.SignEnvelope(n.ident, &env); err != nil {
+			return envelope.NewError(envelope.CodeInternal, "sign envelope: "+err.Error())
+		}
 	}
 	raw, err := json.Marshal(env)
 	if err != nil {
@@ -1018,14 +1057,20 @@ func (n *Node) SendMessage(ctx context.Context, to string, m tools.OutgoingMessa
 		Text:    m.Text,
 		Data:    m.Data,
 	}
+	toLabel := to
+	if p, ok := n.Resolve(to); ok {
+		toLabel = p.Name
+	}
 	sendStart := time.Now()
 	err := n.emit(ctx, id, to, "agent.msg", body)
 	n.metrics.Observe("send.duration_ms", time.Since(sendStart))
 	if err != nil {
 		n.metrics.Inc("send.errors")
+		n.audit.Log(audit.Event{Event: "send", From: n.id, To: toLabel, ID: id, Thread: thread, Kind: kind, Status: "error", Detail: err.Error()})
 		return "", "", err
 	}
 	n.metrics.Inc("messages_sent")
+	n.audit.Log(audit.Event{Event: "send", From: n.id, To: toLabel, ID: id, Thread: thread, Kind: kind, Status: "ok"})
 	return id, thread, nil
 }
 
@@ -1067,6 +1112,11 @@ func (n *Node) emit(ctx context.Context, id, to, method string, body any) error 
 		TimeoutMS: timeoutMS(ctx),
 		Body:      rawBody,
 	}
+	if n.ident != nil {
+		if err := identity.SignEnvelope(n.ident, &env); err != nil {
+			return envelope.NewError(envelope.CodeInternal, "sign envelope: "+err.Error())
+		}
+	}
 	if peer.Addr == "" && n.netClient != nil {
 		raw, err := json.Marshal(env)
 		if err != nil {
@@ -1103,6 +1153,11 @@ func (n *Node) Request(ctx context.Context, to, method string, body any) (json.R
 		TS:        time.Now().UTC(),
 		TimeoutMS: timeoutMS(ctx),
 		Body:      rawBody,
+	}
+	if n.ident != nil {
+		if err := identity.SignEnvelope(n.ident, &env); err != nil {
+			return nil, envelope.NewError(envelope.CodeInternal, "sign envelope: "+err.Error())
+		}
 	}
 	if peer.Addr == "" && n.netClient != nil {
 		return n.requestNetwork(ctx, env)
@@ -1287,6 +1342,15 @@ func (n *Node) handleMsg(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, envelope.HTTPStatus(e.Code), envelope.Envelope{Error: e})
 		return
 	}
+	if env.Cert != "" || env.Sig != "" {
+		if err := identity.VerifyEnvelope(&env); err != nil {
+			writeJSON(w, http.StatusForbidden, envelope.Envelope{Error: envelope.NewError(envelope.CodeUnauthorized, "invalid envelope signature")})
+			return
+		}
+	} else if n.cfg.RequireSignatures {
+		writeJSON(w, http.StatusForbidden, envelope.Envelope{Error: envelope.NewError(envelope.CodeUnauthorized, "signature required")})
+		return
+	}
 	if env.Type == envelope.TypeResponse {
 		writeJSON(w, http.StatusBadRequest, envelope.Envelope{Error: envelope.NewError(envelope.CodeBadRequest, "server does not accept response envelopes")})
 		return
@@ -1302,8 +1366,21 @@ func (n *Node) handleMsg(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, ok := n.Resolve(env.From); !ok {
+	peer, ok := n.Resolve(env.From)
+	if !ok {
 		writeJSON(w, http.StatusForbidden, envelope.Envelope{Error: envelope.NewError(envelope.CodeUnauthorized, "unknown sender")})
+		return
+	}
+	if !n.peerAllowed(env.From, peer.Name) {
+		writeJSON(w, http.StatusForbidden, envelope.Envelope{Error: envelope.NewError(envelope.CodeUnauthorized, "sender not allowed")})
+		return
+	}
+	if env.Type != envelope.TypeResponse && n.seenBefore(env.ID) {
+		if env.Type == envelope.TypeEvent {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		n.writeHandlerError(w, env, envelope.NewError(envelope.CodeConflict, "duplicate envelope id"))
 		return
 	}
 	res, err := n.executeEnvelope(r.Context(), env)
@@ -1311,6 +1388,7 @@ func (n *Node) handleMsg(w http.ResponseWriter, r *http.Request) {
 		n.writeHandlerError(w, env, envelope.AsError(err))
 		return
 	}
+	n.markSeen(env.ID)
 	if env.Type == envelope.TypeEvent {
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -1382,7 +1460,56 @@ func (n *Node) writeHandlerError(w http.ResponseWriter, req envelope.Envelope, e
 }
 
 func (n *Node) writeResponse(w http.ResponseWriter, status int, env envelope.Envelope) {
+	if n.ident != nil {
+		if err := identity.SignEnvelope(n.ident, &env); err != nil {
+			n.log.Warn("sign response failed", "err", err)
+		}
+	}
 	writeJSON(w, status, env)
+}
+
+// peerAllowed applies deny_peers (wins) then allow_peers to a sender, matching
+// by exact node id or case-insensitive peer name.
+func (n *Node) peerAllowed(id, name string) bool {
+	match := func(list []string) bool {
+		for _, rule := range list {
+			if rule == id || (name != "" && strings.EqualFold(rule, name)) {
+				return true
+			}
+		}
+		return false
+	}
+	if match(n.cfg.DenyPeers) {
+		return false
+	}
+	if len(n.cfg.AllowPeers) > 0 {
+		return match(n.cfg.AllowPeers)
+	}
+	return true
+}
+
+// seenBefore reports whether id was handled within the last 24h and prunes
+// older entries.
+func (n *Node) seenBefore(id string) bool {
+	n.seenMu.Lock()
+	defer n.seenMu.Unlock()
+	now := time.Now()
+	for k, t := range n.seen {
+		if now.Sub(t) > 24*time.Hour {
+			delete(n.seen, k)
+		}
+	}
+	t, ok := n.seen[id]
+	return ok && now.Sub(t) <= 24*time.Hour
+}
+
+func (n *Node) markSeen(id string) {
+	n.seenMu.Lock()
+	defer n.seenMu.Unlock()
+	if n.seen == nil {
+		n.seen = map[string]time.Time{}
+	}
+	n.seen[id] = time.Now()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

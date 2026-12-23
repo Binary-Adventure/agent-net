@@ -73,6 +73,9 @@ func TestValidateTable(t *testing.T) {
 			e.Type = TypeResponse
 			e.ReplyTo = "short"
 		}, wantCode: CodeBadRequest},
+		{name: "cert without sig", mutate: func(e *Envelope) { e.Cert = "abc" }, wantCode: CodeBadRequest},
+		{name: "sig without cert", mutate: func(e *Envelope) { e.Sig = "abc" }, wantCode: CodeBadRequest},
+		{name: "cert and sig set together", mutate: func(e *Envelope) { e.Cert = "abc"; e.Sig = "def" }, wantOK: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

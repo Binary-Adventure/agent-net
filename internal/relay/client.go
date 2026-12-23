@@ -146,12 +146,16 @@ func (c *Client) Info(ctx context.Context) (InfoResponse, error) {
 	return out, err
 }
 
-func (c *Client) Join(ctx context.Context, name string) ([]NodeView, error) {
+func (c *Client) Join(ctx context.Context, name string, inviteID ...string) ([]NodeView, error) {
 	var out struct {
 		RelayID string     `json:"relay_id"`
 		Nodes   []NodeView `json:"nodes"`
 	}
-	if err := c.do(ctx, http.MethodPost, "/v1/relay/join", map[string]string{"id": c.nodeID, "name": name}, &out); err != nil {
+	body := map[string]string{"id": c.nodeID, "name": name}
+	if len(inviteID) > 0 && inviteID[0] != "" {
+		body["invite_id"] = inviteID[0]
+	}
+	if err := c.do(ctx, http.MethodPost, "/v1/relay/join", body, &out); err != nil {
 		return nil, err
 	}
 	if out.Nodes == nil {

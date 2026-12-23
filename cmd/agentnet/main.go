@@ -168,11 +168,17 @@ func cmdRelay(args []string) int {
 	printID := fs.Bool("print-id", false, "initialize identity if needed, print relay id and exit")
 	printInvite := fs.Bool("invite", false, "print an invite code for nodes and exit")
 	inviteURL := fs.String("url", "", "relay public URL for -invite (overrides config public_url)")
+	ttlHours := fs.Int("ttl-hours", 0, "invite lifetime in hours for -invite (0 = never expires)")
+	oneTime := fs.Bool("one-time", false, "invite can be used only once")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if *cfgPath == "" {
 		fmt.Fprintln(os.Stderr, "relay: -c relay.json required")
+		return 2
+	}
+	if *ttlHours < 0 {
+		fmt.Fprintln(os.Stderr, "relay: -ttl-hours must not be negative")
 		return 2
 	}
 	cfg, err := relay.LoadConfig(*cfgPath)
@@ -199,7 +205,22 @@ func cmdRelay(args []string) int {
 		if relayURL == "" {
 			relayURL = deriveRelayURL(cfg.Listen)
 		}
-		code, err := relay.EncodeInvite(relay.Invite{V: 1, RelayURL: relayURL, RelayID: srv.ID(), NetworkToken: cfg.NetworkToken})
+		inv := relay.Invite{V: 1, RelayURL: relayURL, RelayID: srv.ID(), NetworkToken: cfg.NetworkToken}
+		if *ttlHours > 0 {
+			inv.ExpiresAt = time.Now().Add(time.Duration(*ttlHours) * time.Hour).Unix()
+		}
+		if *oneTime {
+			inv.OneTime = true
+			inv.ID = relay.NewInviteID()
+		}
+		if inv.OneTime {
+			if err := relay.RegisterInvite(cfg.DataDir, inv.ID, inv.ExpiresAt); err != nil {
+				srv.Close()
+				fmt.Fprintln(os.Stderr, "relay invite:", err)
+				return 1
+			}
+		}
+		code, err := relay.EncodeInvite(inv)
 		srv.Close()
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "relay invite:", err)
@@ -352,7 +373,12 @@ func cmdJoin(args []string) int {
 		fmt.Fprintf(os.Stderr, "join: relay id mismatch: got %s, want %s\n", info.RelayID, inv.RelayID)
 		return 1
 	}
-	nodes, err := client.Join(ctx, cfg.Name)
+	var nodes []relay.NodeView
+	if inv.ID != "" {
+		nodes, err = client.Join(ctx, cfg.Name, inv.ID)
+	} else {
+		nodes, err = client.Join(ctx, cfg.Name)
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "join: relay rejected join:", err)
 		return 1

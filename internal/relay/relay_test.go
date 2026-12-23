@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/Binary-Adventure/agent-net/internal/config"
+	"github.com/Binary-Adventure/agent-net/internal/envelope"
+	"github.com/Binary-Adventure/agent-net/internal/identity"
 )
 
 const (
@@ -582,6 +584,137 @@ func TestLoadConfigDefaultsAndValidation(t *testing.T) {
 	}
 	if _, err := LoadConfig(dir + "/bad.json"); err == nil {
 		t.Fatalf("LoadConfig accepted invalid relay config")
+	}
+}
+
+func TestRelayPreviousTokenRotation(t *testing.T) {
+	srv := newTestServer(t, func(c *Config) {
+		c.PreviousTokens = []string{"old-token"}
+	})
+	c := newClient(t, srv, srv.ID())
+	base := "https://" + srv.Addr()
+
+	if status, out := doReq(t, c, "POST", base+"/v1/relay/join", "old-token", "", map[string]string{"id": nodeA, "name": "alpha"}); status != 200 {
+		t.Fatalf("join with previous token = %d %v, want 200", status, out)
+	}
+	if status, out := doReq(t, c, "GET", base+"/v1/relay/nodes", "old-token", "", nil); status != 200 {
+		t.Fatalf("nodes with previous token = %d %v, want 200", status, out)
+	}
+	if status, _ := doReq(t, c, "GET", base+"/v1/relay/nodes", "test-token", "", nil); status != 200 {
+		t.Fatalf("nodes with current token = %d, want 200", status)
+	}
+	if status, _ := doReq(t, c, "GET", base+"/v1/relay/nodes", "wrong-token", "", nil); status != 401 {
+		t.Fatalf("nodes with wrong token = %d, want 401", status)
+	}
+
+	badCfg := &Config{Listen: "127.0.0.1:0", DataDir: t.TempDir(), NetworkToken: "tok", PreviousTokens: []string{"  "}}
+	if _, err := NewServer(badCfg, nil); err == nil {
+		t.Fatalf("NewServer accepted blank previous token")
+	}
+}
+
+func TestRelayOneTimeInvite(t *testing.T) {
+	var dir string
+	srv := newTestServer(t, func(c *Config) { dir = c.DataDir })
+	netCfg := func() *config.NetworkConfig {
+		return &config.NetworkConfig{RelayURL: "https://" + srv.Addr(), RelayID: srv.ID(), NetworkToken: "test-token"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	invID := NewInviteID()
+	if err := RegisterInvite(dir, invID, time.Now().Add(time.Hour).Unix()); err != nil {
+		t.Fatalf("RegisterInvite: %v", err)
+	}
+	ncA, err := NewClient(netCfg(), nodeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ncA.Join(ctx, "alpha", invID); err != nil {
+		t.Fatalf("Join with one-time invite: %v", err)
+	}
+	ncB, err := NewClient(netCfg(), nodeB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ncB.Join(ctx, "beta", invID); err == nil || !strings.Contains(err.Error(), "already used") {
+		t.Fatalf("second Join with same invite = %v, want already used", err)
+	}
+	if _, err := ncB.Join(ctx, "beta", NewInviteID()); err == nil || !strings.Contains(err.Error(), "invalid invite") {
+		t.Fatalf("Join with unknown invite = %v, want invalid invite", err)
+	}
+	expiredID := NewInviteID()
+	if err := RegisterInvite(dir, expiredID, time.Now().Add(-time.Hour).Unix()); err != nil {
+		t.Fatalf("RegisterInvite expired: %v", err)
+	}
+	if _, err := ncB.Join(ctx, "beta", expiredID); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("Join with expired invite = %v, want expired", err)
+	}
+	if _, err := ncB.Join(ctx, "beta"); err != nil {
+		t.Fatalf("Join without invite after failures: %v", err)
+	}
+}
+
+func TestRelayRequireSignatures(t *testing.T) {
+	srv := newTestServer(t, func(c *Config) { c.RequireSignatures = true })
+	c := newClient(t, srv, srv.ID())
+	base := "https://" + srv.Addr()
+
+	idA, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := identity.Generate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []struct{ id, name string }{{idA.ID, "alpha"}, {idB.ID, "beta"}} {
+		if status, out := doReq(t, c, "POST", base+"/v1/relay/join", "test-token", "", map[string]string{"id": n.id, "name": n.name}); status != 200 {
+			t.Fatalf("join %s = %d %v", n.id, status, out)
+		}
+	}
+
+	unsigned := makeEnvelope(idA.ID, idB.ID, envID)
+	status, out := doReq(t, c, "POST", base+"/v1/relay/send", "test-token", idA.ID, unsigned)
+	if status != 403 {
+		t.Fatalf("unsigned send status = %d %v, want 403", status, out)
+	}
+	errObj, _ := out["error"].(map[string]any)
+	if errObj["code"] != "unauthorized" || errObj["message"] != "signature required" {
+		t.Fatalf("unsigned send error = %v", out["error"])
+	}
+
+	env := envelope.Envelope{
+		V:      1,
+		ID:     "11111111111111111111111111111111",
+		Type:   envelope.TypeEvent,
+		From:   idA.ID,
+		To:     idB.ID,
+		Method: "agent.msg",
+		TS:     time.Now().UTC(),
+		Body:   json.RawMessage(`{"text":"hi"}`),
+	}
+	if err := identity.SignEnvelope(idA, &env); err != nil {
+		t.Fatal(err)
+	}
+	signed, err := json.Marshal(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status, out := doReq(t, c, "POST", base+"/v1/relay/send", "test-token", idA.ID, signed); status != 200 || out["queued"] != float64(1) {
+		t.Fatalf("signed send = %d %v, want 200 queued 1", status, out)
+	}
+
+	tampered := env
+	tampered.Body = json.RawMessage(`{"text":"changed"}`)
+	rawTampered, _ := json.Marshal(tampered)
+	status, out = doReq(t, c, "POST", base+"/v1/relay/send", "test-token", idA.ID, rawTampered)
+	if status != 403 {
+		t.Fatalf("tampered signed send status = %d %v, want 403", status, out)
+	}
+	errObj, _ = out["error"].(map[string]any)
+	if errObj["message"] != "invalid envelope signature" {
+		t.Fatalf("tampered send error = %v", out["error"])
 	}
 }
 

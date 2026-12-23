@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -216,6 +217,91 @@ func TestSpoofedFromUnauthorized(t *testing.T) {
 	_ = cfgB
 }
 
+func TestRequireSignaturesRejectsUnsigned(t *testing.T) {
+	addrs := testutil.FreeAddrs(t, 4)
+	cfgA := &config.Config{
+		Name:     "a",
+		Listen:   addrs[0],
+		LocalAPI: addrs[1],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+	}
+	cfgB := &config.Config{
+		Name:              "b",
+		Listen:            addrs[2],
+		LocalAPI:          addrs[3],
+		DataDir:           t.TempDir(),
+		WaitMaxS:          120,
+		RequireSignatures: true,
+	}
+	idA := testutil.InitIdentity(t, cfgA)
+	idB := testutil.InitIdentity(t, cfgB)
+	cfgA.Peers = []config.Peer{{Name: "b", ID: idB.ID, Addr: addrs[2]}}
+	cfgB.Peers = []config.Peer{{Name: "a", ID: idA.ID, Addr: addrs[0]}}
+	a := testutil.StartNode(t, cfgA)
+	b := testutil.StartNode(t, cfgB)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Terminal nodes with identities sign automatically.
+	if _, err := a.Request(ctx, "b", "sys.ping", nil); err != nil {
+		t.Fatalf("signed request a->b: %v", err)
+	}
+	if _, _, err := a.SendMessage(ctx, "b", tools.OutgoingMessage{Text: "signed hello"}); err != nil {
+		t.Fatalf("signed SendMessage a->b: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(cfgA.DataDir, "audit.log")); err != nil || !strings.Contains(string(data), `"event":"send"`) {
+		t.Fatalf("A audit log = %q, %v; want send event", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(cfgB.DataDir, "audit.log")); err != nil || !strings.Contains(string(data), `"event":"receive"`) {
+		t.Fatalf("B audit log = %q, %v; want receive event", data, err)
+	}
+
+	hc := &http.Client{Transport: &http.Transport{TLSClientConfig: identity.ClientTLS(idA, idB.ID)}, Timeout: 5 * time.Second}
+	post := func(env envelope.Envelope) (int, *envelope.Error) {
+		t.Helper()
+		payload, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := hc.Post("https://"+b.Addr()+"/v1/msg", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("raw post to b: %v", err)
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		var out envelope.Envelope
+		_ = json.Unmarshal(data, &out)
+		return resp.StatusCode, out.Error
+	}
+
+	base := envelope.Envelope{
+		V:         1,
+		ID:        envelope.NewID(),
+		Type:      envelope.TypeRequest,
+		From:      idA.ID,
+		To:        idB.ID,
+		Method:    "sys.ping",
+		TS:        time.Now().UTC(),
+		TimeoutMS: 5000,
+	}
+	status, envErr := post(base)
+	if status != http.StatusForbidden || envErr == nil || envErr.Code != envelope.CodeUnauthorized || envErr.Message != "signature required" {
+		t.Fatalf("unsigned status=%d err=%+v, want 403 signature required", status, envErr)
+	}
+
+	signed := base
+	signed.ID = envelope.NewID()
+	if err := identity.SignEnvelope(idA, &signed); err != nil {
+		t.Fatal(err)
+	}
+	signed.Body = json.RawMessage(`{"tampered":true}`)
+	status, envErr = post(signed)
+	if status != http.StatusForbidden || envErr == nil || envErr.Message != "invalid envelope signature" {
+		t.Fatalf("tampered signed status=%d err=%+v, want 403 invalid envelope signature", status, envErr)
+	}
+}
+
 func TestNonLoopbackNeedsIdentity(t *testing.T) {
 	cfg := &config.Config{
 		Name:     "a",
@@ -357,6 +443,10 @@ func TestAgentMsgDialogAndLocalAPI(t *testing.T) {
 	m := msgs[0]
 	if m.ID != id || m.Thread != thread || m.Kind != "command" || m.Text != "hi from a" || m.From != "a" || m.FromName != "a" {
 		t.Fatalf("message = %+v", m)
+	}
+	auditData, err := os.ReadFile(filepath.Join(cfgB.DataDir, "audit.log"))
+	if err != nil || !strings.Contains(string(auditData), `"event":"receive"`) {
+		t.Fatalf("audit log = %q, %v; want receive event", auditData, err)
 	}
 
 	raw, err := clientB.Call(ctx, "inbox_ack", map[string]any{"ids": []string{id}})

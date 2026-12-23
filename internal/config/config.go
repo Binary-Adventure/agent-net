@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/Binary-Adventure/agent-net/internal/identity"
 )
@@ -59,6 +60,9 @@ type Config struct {
 	Update              *UpdateConfig  `json:"update,omitempty"`
 	WaitMaxS            int            `json:"wait_max_s,omitempty"`
 	Peers               []Peer         `json:"peers"`
+	RequireSignatures   bool           `json:"require_signatures,omitempty"`
+	AllowPeers          []string       `json:"allow_peers,omitempty"`
+	DenyPeers           []string       `json:"deny_peers,omitempty"`
 }
 
 func Load(path string) (*Config, error) {
@@ -186,6 +190,16 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: session_name_template must not contain control characters")
 		}
 	}
+	for _, p := range c.AllowPeers {
+		if !validPeerListEntry(p) {
+			return fmt.Errorf("config: invalid allow_peers entry %q", p)
+		}
+	}
+	for _, p := range c.DenyPeers {
+		if !validPeerListEntry(p) {
+			return fmt.Errorf("config: invalid deny_peers entry %q", p)
+		}
+	}
 	seen := map[string]bool{}
 	for _, p := range c.Peers {
 		if p.Name == "" || strings.ContainsAny(p.Name, " \t\r\n") {
@@ -203,6 +217,18 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func validPeerListEntry(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func validUpdatePublicKey(s string) bool {
