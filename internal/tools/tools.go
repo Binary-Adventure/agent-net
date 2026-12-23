@@ -42,7 +42,9 @@ type Backend interface {
 	SessionsList(ctx context.Context, peer string) ([]sessions.PeerSessions, error)
 	SessionCreate(ctx context.Context, to, name, model string) (string, sessions.Entry, error)
 	SessionSetOpen(ctx context.Context, to, id string, open bool) (string, sessions.Entry, error)
+	SessionDelete(ctx context.Context, to, id string) (string, sessions.Entry, error)
 	UpdateStatus() update.Status
+	WakeStatus() sessions.WakeStatus
 }
 
 type Handler func(ctx context.Context, args json.RawMessage) (any, error)
@@ -65,7 +67,9 @@ func New(b Backend) *Registry {
 	r.handlers["session_create"] = r.sessionCreate
 	r.handlers["session_open"] = r.sessionOpen
 	r.handlers["session_close"] = r.sessionClose
+	r.handlers["session_delete"] = r.sessionDelete
 	r.handlers["update_status"] = r.updateStatus
+	r.handlers["wake_status"] = r.wakeStatus
 	return r
 }
 
@@ -367,6 +371,32 @@ func (r *Registry) updateStatus(ctx context.Context, args json.RawMessage) (any,
 		return nil, err
 	}
 	return r.b.UpdateStatus(), nil
+}
+
+func (r *Registry) wakeStatus(ctx context.Context, args json.RawMessage) (any, error) {
+	var a struct{}
+	if err := decodeArgs(args, &a); err != nil {
+		return nil, err
+	}
+	return r.b.WakeStatus(), nil
+}
+
+func (r *Registry) sessionDelete(ctx context.Context, args json.RawMessage) (any, error) {
+	var a struct {
+		ID string `json:"id"`
+		To string `json:"to"`
+	}
+	if err := decodeArgs(args, &a); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(a.ID) == "" {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "id is required")
+	}
+	peer, entry, err := r.b.SessionDelete(ctx, a.To, a.ID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"peer": peer, "session": entry}, nil
 }
 
 func (r *Registry) sessionSetOpen(ctx context.Context, args json.RawMessage, open bool) (any, error) {

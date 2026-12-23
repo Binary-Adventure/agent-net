@@ -204,14 +204,14 @@ func TestGoldenProtocol(t *testing.T) {
 		"peers_list", "msg_send", "inbox_wait", "inbox_ack",
 		"dataset_send", "transfer_status", "dataset_list",
 		"sessions_list", "session_create", "session_open", "session_close",
-		"update_status",
+		"session_delete", "update_status", "wake_status",
 	} {
 		if !names[want] {
 			t.Errorf("tools/list missing %q: %v", want, names)
 		}
 	}
-	if len(names) != 12 {
-		t.Errorf("tools/list has %d tools, want 12: %v", len(names), names)
+	if len(names) != 14 {
+		t.Errorf("tools/list has %d tools, want 14: %v", len(names), names)
 	}
 
 	pingResp := tc.readID("p")

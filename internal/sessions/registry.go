@@ -176,6 +176,25 @@ func (r *Registry) Update(target string, fn func(*Entry) error) (Entry, error) {
 	return updated, nil
 }
 
+func (r *Registry) Remove(target string) (Entry, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entries, err := r.readLocked()
+	if err != nil {
+		return Entry{}, err
+	}
+	idx := findIndex(entries, target)
+	if idx < 0 {
+		return Entry{}, os.ErrNotExist
+	}
+	removed := entries[idx]
+	entries = append(entries[:idx], entries[idx+1:]...)
+	if err := r.writeLocked(entries); err != nil {
+		return Entry{}, err
+	}
+	return removed, nil
+}
+
 func (r *Registry) NameExists(name string) (bool, error) {
 	entries, err := r.List()
 	if err != nil {

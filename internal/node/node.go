@@ -165,6 +165,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 	n.handlers["sessions.list"] = n.handleSessionsList
 	n.handlers["sessions.create"] = n.handleSessionsCreate
 	n.handlers["sessions.set_open"] = n.handleSessionsSetOpen
+	n.handlers["sessions.delete"] = n.handleSessionsDelete
 	n.handlers["xfer.blob"] = n.handleRelayBlob
 	return n, nil
 }
@@ -209,6 +210,23 @@ func (n *Node) handleSessionsSetOpen(ctx context.Context, from string, body json
 		return nil, envelope.NewError(envelope.CodeBadRequest, "id is required")
 	}
 	return n.sessions.SetOpen(ctx, a.ID, a.Open)
+}
+
+func (n *Node) handleSessionsDelete(ctx context.Context, from string, body json.RawMessage) (any, error) {
+	var a struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(body, &a); err != nil {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "bad sessions.delete body: "+err.Error())
+	}
+	if strings.TrimSpace(a.ID) == "" {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "id is required")
+	}
+	entry, err := n.sessions.Delete(ctx, a.ID)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"session": entry}, nil
 }
 
 func (n *Node) handleOffer(ctx context.Context, from string, body json.RawMessage) (any, error) {
@@ -873,6 +891,32 @@ func (n *Node) SessionSetOpen(ctx context.Context, to, id string, open bool) (st
 		return "", sessions.Entry{}, envelope.NewError(envelope.CodeInternal, "decode session: "+err.Error())
 	}
 	return p.Name, e, nil
+}
+
+func (n *Node) SessionDelete(ctx context.Context, to, id string) (string, sessions.Entry, error) {
+	if n.isLocalSessionTarget(to) {
+		e, err := n.sessions.Delete(ctx, id)
+		return "local", e, err
+	}
+	p, ok := n.Resolve(to)
+	if !ok {
+		return "", sessions.Entry{}, envelope.NewError(envelope.CodeBadRequest, "unknown peer: "+to)
+	}
+	raw, err := n.Request(ctx, p.Name, "sessions.delete", map[string]string{"id": id})
+	if err != nil {
+		return "", sessions.Entry{}, err
+	}
+	var reply struct {
+		Session sessions.Entry `json:"session"`
+	}
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return "", sessions.Entry{}, envelope.NewError(envelope.CodeInternal, "decode session: "+err.Error())
+	}
+	return p.Name, reply.Session, nil
+}
+
+func (n *Node) WakeStatus() sessions.WakeStatus {
+	return n.sessions.Status()
 }
 
 // TransferOffer implements xfer.Remote: send xfer.offer as a request envelope.

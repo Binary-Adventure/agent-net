@@ -29,10 +29,12 @@ type fakeRunner struct {
 	shells       []struct{ id, text, command string }
 	synthetics   []struct{ id, text, desc string }
 	list         []OpenCodeSession
+	deleted      []string
 	nextID       int
 	createErr    error
 	shellErr     func(id string) error
 	syntheticErr func(id string) error
+	deleteErr    error
 	listErr      error
 }
 
@@ -86,6 +88,19 @@ func (f *fakeRunner) Synthetic(ctx context.Context, sessionID, text, description
 	}
 	f.synthetics = append(f.synthetics, struct{ id, text, desc string }{sessionID, text, description})
 	return nil
+}
+
+func (f *fakeRunner) Delete(ctx context.Context, sessionID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deleted = append(f.deleted, sessionID)
+	return f.deleteErr
+}
+
+func (f *fakeRunner) deletedSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.deleted...)
 }
 
 func (f *fakeRunner) snapshot() (created int, shells []struct{ id, text string }) {
@@ -445,6 +460,186 @@ func TestSetOpenAdoptsExistingOpenCodeSession(t *testing.T) {
 	// Invalid model reference (no slash) is refused.
 	if _, err := m.SetOpen(context.Background(), "other", true); !errors.Is(err, envelope.ErrBadRequest) {
 		t.Fatalf("invalid model adopt err = %v, want bad_request", err)
+	}
+}
+
+func TestWakeRulesTargetSessions(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.WakeRules = []config.WakeRule{
+		{From: "pc-b", Kind: "command", ThreadPrefix: "ops-", Session: "alpha"},
+		{From: "node-c", Session: "new"},
+	}
+	runner := &fakeRunner{}
+	m := newTestManager(t, cfg, runner)
+	alpha, err := m.Create(context.Background(), "alpha", "", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetOpen(context.Background(), alpha.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	beta, err := m.Create(context.Background(), "beta", "", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Notify(WakeInput{FromName: "pc-b", FromID: "b", MessageID: "r1", Thread: "ops-7", Mailbox: "default", Kind: "command", Text: "routed"})
+	waitFor(t, func() bool { _, p := runner.snapshot(); return len(p) == 1 })
+	_, prompts := runner.snapshot()
+	if prompts[0].id != alpha.ID {
+		t.Fatalf("rule routed to %s, want closed alpha %s", prompts[0].id, alpha.ID)
+	}
+	if !strings.Contains(prompts[0].text, "routed") {
+		t.Fatalf("routed prompt = %q", prompts[0].text)
+	}
+
+	// Rule with Session "new" creates a fresh session even though beta is open.
+	m.Notify(WakeInput{FromName: "pc-c", FromID: "node-c", MessageID: "r2", Thread: "t", Mailbox: "default", Kind: "message", Text: "fresh rule"})
+	waitFor(t, func() bool { _, p := runner.snapshot(); return len(p) == 2 })
+	created, prompts := runner.snapshot()
+	if created != 3 {
+		t.Fatalf("created = %d, want 3 (alpha, beta, rule-new)", created)
+	}
+	if prompts[1].id == beta.ID || prompts[1].id == alpha.ID {
+		t.Fatalf("rule new reused session %s", prompts[1].id)
+	}
+	entries, _ := m.List()
+	if len(entries) != 3 {
+		t.Fatalf("sessions = %+v, want 3", entries)
+	}
+	st := m.Status()
+	if st.Rules != 2 || st.Processed != 2 || st.Failed != 0 || st.Busy || st.Mode != "shell" {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestWakeModeSynthetic(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.WakeMode = "synthetic"
+	runner := &fakeRunner{}
+	m := newTestManager(t, cfg, runner)
+	entry, err := m.Create(context.Background(), "alpha", "", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Notify(WakeInput{FromName: "pc-b", FromID: "b", MessageID: "s1", Thread: "t", Mailbox: "default", Kind: "command", Text: "do synthetic thing"})
+	waitFor(t, func() bool { return m.Status().Processed == 1 })
+	if created, shells := runner.snapshot(); created != 1 || len(shells) != 0 {
+		t.Fatalf("synthetic mode ran shell: created=%d shells=%v", created, shells)
+	}
+	syn := runner.syntheticSnapshot()
+	if len(syn) != 1 || syn[0].id != entry.ID || !strings.Contains(syn[0].text, "do synthetic thing") || !strings.Contains(syn[0].text, "s1") {
+		t.Fatalf("synthetic = %+v", syn)
+	}
+	if entries, _ := os.ReadDir(filepath.Join(cfg.DataDir, "wakes")); len(entries) != 0 {
+		t.Fatalf("synthetic mode wrote wake files: %v", entries)
+	}
+	st := m.Status()
+	if st.Mode != "synthetic" || st.Processed != 1 || st.Failed != 0 || st.Busy || st.LastWakeAt == "" || st.LastError != "" {
+		t.Fatalf("status = %+v", st)
+	}
+}
+
+func TestSessionNameTemplate(t *testing.T) {
+	cfg := newTestConfig(t)
+	cfg.SessionNameTemplate = "custom-{peer}-{timestamp}"
+	runner := &fakeRunner{}
+	m := newTestManager(t, cfg, runner)
+	m.Notify(WakeInput{FromName: "pc b!", FromID: "b", MessageID: "n1", Thread: "t", Mailbox: "default", Kind: "message", Text: "hi"})
+	waitFor(t, func() bool { return m.Status().Processed == 1 })
+	entries, err := m.List()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("sessions = %+v, %v", entries, err)
+	}
+	nameRe := regexp.MustCompile(`^custom-pc-b-[0-9]{8}-[0-9]{6}$`)
+	if !nameRe.MatchString(entries[0].Name) {
+		t.Fatalf("templated name = %q", entries[0].Name)
+	}
+
+	// Blank template after trimming falls back to the default name.
+	cfg2 := newTestConfig(t)
+	cfg2.SessionNameTemplate = "   "
+	m2 := newTestManager(t, cfg2, &fakeRunner{})
+	m2.Notify(WakeInput{FromName: "pc-b", FromID: "b", MessageID: "n2", Thread: "t", Mailbox: "default", Kind: "message", Text: "hi"})
+	waitFor(t, func() bool { return m2.Status().Processed == 1 })
+	entries2, _ := m2.List()
+	if len(entries2) != 1 || !strings.HasPrefix(entries2[0].Name, "agentnet-pc-b-") {
+		t.Fatalf("fallback name = %+v", entries2)
+	}
+}
+
+func TestWakeStatusLimitsAndFailure(t *testing.T) {
+	cfg := newTestConfig(t)
+	runner := &fakeRunner{}
+	m := newTestManager(t, cfg, runner)
+	st := m.Status()
+	if st.QueueCap != 64 || st.Mode != "shell" || st.Rules != 0 || st.Processed != 0 || st.Failed != 0 || st.Busy || st.LastWakeAt != "" {
+		t.Fatalf("initial status = %+v", st)
+	}
+	if _, err := m.Create(context.Background(), "alpha", "", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	m.Notify(WakeInput{FromName: "pc-b", FromID: "b", MessageID: "k1", Thread: "t", Mailbox: "default", Kind: "command", Text: "ok"})
+	waitFor(t, func() bool { return m.Status().Processed == 1 })
+	st = m.Status()
+	if st.Busy || st.Failed != 0 || st.LastWakeAt == "" || st.LastError != "" || st.LastDurationMS < 0 {
+		t.Fatalf("status after wake = %+v", st)
+	}
+	if _, err := time.Parse(time.RFC3339, st.LastWakeAt); err != nil {
+		t.Fatalf("last_wake_at = %q: %v", st.LastWakeAt, err)
+	}
+
+	// Failing shell and synthetic fallback increments failed and records the error.
+	fcfg := newTestConfig(t)
+	frunner := &fakeRunner{
+		shellErr:     func(string) error { return errors.New("shell down") },
+		syntheticErr: func(string) error { return errors.New("synthetic down") },
+	}
+	fm := newTestManager(t, fcfg, frunner)
+	if _, err := fm.Create(context.Background(), "alpha", "", "manual"); err != nil {
+		t.Fatal(err)
+	}
+	fm.Notify(WakeInput{FromName: "pc-b", FromID: "b", MessageID: "k2", Thread: "t", Mailbox: "default", Kind: "command", Text: "fail"})
+	waitFor(t, func() bool { return fm.Status().Failed == 1 })
+	fst := fm.Status()
+	if fst.Processed != 0 || fst.Busy || fst.LastError == "" || fst.LastWakeAt == "" {
+		t.Fatalf("status after failure = %+v", fst)
+	}
+}
+
+func TestSessionDeleteRemovesRegistryAndRunnerSession(t *testing.T) {
+	cfg := newTestConfig(t)
+	runner := &fakeRunner{}
+	m := newTestManager(t, cfg, runner)
+	entry, err := m.Create(context.Background(), "first", "", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := m.Delete(context.Background(), "first")
+	if err != nil || removed.ID != entry.ID {
+		t.Fatalf("Delete = %+v, %v", removed, err)
+	}
+	if entries, _ := m.List(); len(entries) != 0 {
+		t.Fatalf("sessions after delete = %+v", entries)
+	}
+	if del := runner.deletedSnapshot(); len(del) != 1 || del[0] != entry.ID {
+		t.Fatalf("runner deleted = %v, want %s", del, entry.ID)
+	}
+	if _, err := m.Delete(context.Background(), "first"); !errors.Is(err, envelope.ErrBadRequest) {
+		t.Fatalf("Delete missing err = %v, want bad_request", err)
+	}
+
+	// Runner delete error is logged and the registry entry is still removed.
+	runner.deleteErr = errors.New("opencode unavailable")
+	second, err := m.Create(context.Background(), "second", "", "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err = m.Delete(context.Background(), second.ID)
+	if err != nil || removed.ID != second.ID {
+		t.Fatalf("Delete with runner error = %+v, %v", removed, err)
+	}
+	if entries, _ := m.List(); len(entries) != 0 {
+		t.Fatalf("sessions after best-effort delete = %+v", entries)
 	}
 }
 

@@ -179,5 +179,31 @@ func Definitions() []Definition {
 				"additionalProperties": false,
 			},
 		},
+		{
+			Name: "session_delete",
+			Description: "Delete a session from the registry and delete the underlying OpenCode session (best-effort on the OpenCode side; the registry entry is removed either way). " +
+				"Omit to for local, or pass peer name/id to call sessions.delete on that peer. " +
+				ModelLimitNote,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id": map[string]any{"type": "string", "description": "Session id or name"},
+					"to": map[string]any{"type": "string", "description": "Optional target peer; omit for local"},
+				},
+				"required":             []string{"id"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name: "wake_status",
+			Description: "Read-only wake queue status: queue_len, queue_cap, busy, processed, failed, last_wake_at, last_duration_ms, last_error, mode (shell|synthetic), rules count. " +
+				"Does not trigger a wake. " +
+				ModelLimitNote,
+			InputSchema: map[string]any{
+				"type":                 "object",
+				"properties":           map[string]any{},
+				"additionalProperties": false,
+			},
+		},
 	}
 }

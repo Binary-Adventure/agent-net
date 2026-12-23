@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -119,6 +120,53 @@ func TestValidateUpdate(t *testing.T) {
 		c.Update = &u
 		if err := c.Validate(); err == nil {
 			t.Errorf("invalid update config %d accepted: %+v", i, u)
+		}
+	}
+}
+
+func TestValidateWakeConfig(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			Name:     "a",
+			Listen:   "127.0.0.1:0",
+			LocalAPI: "127.0.0.1:0",
+			DataDir:  t.TempDir(),
+			WaitMaxS: 120,
+			Peers:    []Peer{},
+		}
+	}
+	valid := []func(*Config){
+		func(c *Config) { c.WakeMode = "" },
+		func(c *Config) { c.WakeMode = "shell" },
+		func(c *Config) { c.WakeMode = "synthetic" },
+		func(c *Config) {
+			c.WakeRules = []WakeRule{
+				{Session: "new"},
+				{From: "pc-b", Kind: "command", ThreadPrefix: "t-", Session: "alpha"},
+			}
+		},
+		func(c *Config) { c.SessionNameTemplate = "agentnet-{peer}-{timestamp}" },
+	}
+	for i, edit := range valid {
+		c := base()
+		edit(c)
+		if err := c.Validate(); err != nil {
+			t.Errorf("valid wake config %d rejected: %v", i, err)
+		}
+	}
+	invalid := []func(*Config){
+		func(c *Config) { c.WakeMode = "other" },
+		func(c *Config) { c.WakeRules = []WakeRule{{From: "pc-b"}} },
+		func(c *Config) { c.WakeRules = []WakeRule{{Session: "   "}} },
+		func(c *Config) { c.WakeRules = []WakeRule{{Kind: "dataset", Session: "new"}} },
+		func(c *Config) { c.SessionNameTemplate = "line\nbreak" },
+		func(c *Config) { c.SessionNameTemplate = strings.Repeat("x", 121) },
+	}
+	for i, edit := range invalid {
+		c := base()
+		edit(c)
+		if err := c.Validate(); err == nil {
+			t.Errorf("invalid wake config %d accepted", i)
 		}
 	}
 }

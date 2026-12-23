@@ -34,21 +34,31 @@ type UpdateConfig struct {
 	PublicKey          string `json:"public_key,omitempty"`
 }
 
+type WakeRule struct {
+	From         string `json:"from,omitempty"`
+	Kind         string `json:"kind,omitempty"`
+	ThreadPrefix string `json:"thread_prefix,omitempty"`
+	Session      string `json:"session"`
+}
+
 type Config struct {
-	Name            string         `json:"name"`
-	Listen          string         `json:"listen"`
-	LocalAPI        string         `json:"local_api"`
-	DataDir         string         `json:"data_dir"`
-	IncomingDir     string         `json:"incoming_dir,omitempty"`
-	ShareRoots      []string       `json:"share_roots,omitempty"`
-	MaxDatasetBytes int64          `json:"max_dataset_bytes,omitempty"`
-	OpencodeCmd     string         `json:"opencode_cmd,omitempty"`
-	WorkspaceDir    string         `json:"workspace_dir,omitempty"`
-	SessionsFile    string         `json:"sessions_file,omitempty"`
-	Network         *NetworkConfig `json:"network,omitempty"`
-	Update          *UpdateConfig  `json:"update,omitempty"`
-	WaitMaxS        int            `json:"wait_max_s,omitempty"`
-	Peers           []Peer         `json:"peers"`
+	Name                string         `json:"name"`
+	Listen              string         `json:"listen"`
+	LocalAPI            string         `json:"local_api"`
+	DataDir             string         `json:"data_dir"`
+	IncomingDir         string         `json:"incoming_dir,omitempty"`
+	ShareRoots          []string       `json:"share_roots,omitempty"`
+	MaxDatasetBytes     int64          `json:"max_dataset_bytes,omitempty"`
+	OpencodeCmd         string         `json:"opencode_cmd,omitempty"`
+	WorkspaceDir        string         `json:"workspace_dir,omitempty"`
+	SessionsFile        string         `json:"sessions_file,omitempty"`
+	WakeMode            string         `json:"wake_mode,omitempty"`
+	WakeRules           []WakeRule     `json:"wake_rules,omitempty"`
+	SessionNameTemplate string         `json:"session_name_template,omitempty"`
+	Network             *NetworkConfig `json:"network,omitempty"`
+	Update              *UpdateConfig  `json:"update,omitempty"`
+	WaitMaxS            int            `json:"wait_max_s,omitempty"`
+	Peers               []Peer         `json:"peers"`
 }
 
 func Load(path string) (*Config, error) {
@@ -155,6 +165,25 @@ func (c *Config) Validate() error {
 	for _, r := range c.ShareRoots {
 		if r == "" {
 			return fmt.Errorf("config: share_roots must not contain an empty path")
+		}
+	}
+	if c.WakeMode != "" && c.WakeMode != "shell" && c.WakeMode != "synthetic" {
+		return fmt.Errorf("config: wake_mode must be shell or synthetic, got %q", c.WakeMode)
+	}
+	for _, r := range c.WakeRules {
+		if strings.TrimSpace(r.Session) == "" {
+			return fmt.Errorf("config: wake_rules[].session is required")
+		}
+		if r.Kind != "" && r.Kind != "message" && r.Kind != "command" && r.Kind != "reply" {
+			return fmt.Errorf("config: wake_rules[].kind must be message, command or reply, got %q", r.Kind)
+		}
+	}
+	if tpl := c.SessionNameTemplate; tpl != "" {
+		if len(tpl) > 120 {
+			return fmt.Errorf("config: session_name_template exceeds 120 characters")
+		}
+		if strings.IndexFunc(tpl, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+			return fmt.Errorf("config: session_name_template must not contain control characters")
 		}
 	}
 	seen := map[string]bool{}

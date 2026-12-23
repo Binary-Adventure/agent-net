@@ -34,6 +34,7 @@ type Runner interface {
 	Shell(ctx context.Context, sessionID, command string) error
 	Synthetic(ctx context.Context, sessionID, text, description string) error
 	List(ctx context.Context) ([]OpenCodeSession, error)
+	Delete(ctx context.Context, sessionID string) error
 }
 
 type cliRunner struct {
@@ -202,6 +203,15 @@ func (r *cliRunner) Synthetic(ctx context.Context, sessionID, text, description 
 		"resume":      true,
 	}
 	_, err := r.runAPI(ctx, "post", path, req)
+	return err
+}
+
+// Delete removes an OpenCode session.
+func (r *cliRunner) Delete(ctx context.Context, sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return errors.New("empty session id")
+	}
+	_, err := r.runAPI(ctx, "delete", "/api/session/"+url.PathEscape(sessionID), nil)
 	return err
 }
 

@@ -19,6 +19,7 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/inbox"
 	"github.com/Binary-Adventure/agent-net/internal/localapi"
 	"github.com/Binary-Adventure/agent-net/internal/node"
+	"github.com/Binary-Adventure/agent-net/internal/sessions"
 	"github.com/Binary-Adventure/agent-net/internal/testutil"
 	"github.com/Binary-Adventure/agent-net/internal/tools"
 	"github.com/Binary-Adventure/agent-net/internal/update"
@@ -439,6 +440,36 @@ func TestUpdateStatusTool(t *testing.T) {
 	}
 	if !st.Checked || st.Current != "v0.7.1" || st.Latest != "v9.9.9" || !st.UpdateAvailable || st.CheckedAt != saved.CheckedAt {
 		t.Fatalf("update_status after check = %+v", st)
+	}
+}
+
+func TestWakeStatusAndSessionDeleteTools(t *testing.T) {
+	_, b, cfgB := startPair(t)
+	token, err := localapi.LoadToken(cfgB.DataDir)
+	if err != nil {
+		t.Fatalf("load token: %v", err)
+	}
+	clientB := localapi.NewClient("http://"+b.LocalAPIAddr(), token)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	raw, err := clientB.Call(ctx, "wake_status", nil)
+	if err != nil {
+		t.Fatalf("wake_status: %v", err)
+	}
+	var st sessions.WakeStatus
+	if err := json.Unmarshal(raw, &st); err != nil {
+		t.Fatalf("decode wake_status: %v (%s)", err, raw)
+	}
+	if st.QueueCap != 64 || st.Mode != "shell" || st.Rules != 0 || st.Busy || st.Processed != 0 || st.Failed != 0 || st.QueueLen < 0 {
+		t.Fatalf("wake_status = %+v", st)
+	}
+
+	if _, err := clientB.Call(ctx, "session_delete", json.RawMessage(`{"id":"missing"}`)); err == nil {
+		t.Fatalf("session_delete unknown id succeeded")
+	}
+	if _, err := clientB.Call(ctx, "session_delete", json.RawMessage(`{}`)); err == nil {
+		t.Fatalf("session_delete without id succeeded")
 	}
 }
 

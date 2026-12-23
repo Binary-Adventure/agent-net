@@ -37,6 +37,20 @@ func ValidModel(model string) bool {
 	return ok && provider != "" && id != ""
 }
 
+// WakeStatus is a snapshot of the wake queue and worker counters.
+type WakeStatus struct {
+	QueueLen       int    `json:"queue_len"`
+	QueueCap       int    `json:"queue_cap"`
+	Busy           bool   `json:"busy"`
+	Processed      int64  `json:"processed"`
+	Failed         int64  `json:"failed"`
+	LastWakeAt     string `json:"last_wake_at,omitempty"`
+	LastDurationMS int64  `json:"last_duration_ms,omitempty"`
+	LastError      string `json:"last_error,omitempty"`
+	Mode           string `json:"mode"`
+	Rules          int    `json:"rules"`
+}
+
 type WakeInput struct {
 	Mailbox   string
 	FromID    string
@@ -50,15 +64,22 @@ type WakeInput struct {
 }
 
 type Manager struct {
-	cfg       *config.Config
-	registry  *Registry
-	workspace string
-	log       *slog.Logger
-	runner    Runner
-	queue     chan WakeInput
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
+	cfg        *config.Config
+	registry   *Registry
+	workspace  string
+	log        *slog.Logger
+	runner     Runner
+	queue      chan WakeInput
+	ctx        context.Context
+	cancel     context.CancelFunc
+	wg         sync.WaitGroup
+	statusMu   sync.Mutex
+	busy       bool
+	processed  int64
+	failed     int64
+	lastWakeAt string
+	lastWakeMS int64
+	lastError  string
 }
 
 func NewManager(cfg *config.Config, logger *slog.Logger) *Manager {
@@ -102,9 +123,67 @@ func (m *Manager) worker() {
 		case <-m.ctx.Done():
 			return
 		case in := <-m.queue:
-			m.handleWake(m.ctx, in)
+			m.handleQueuedWake(in)
 		}
 	}
+}
+
+func (m *Manager) handleQueuedWake(in WakeInput) {
+	m.statusMu.Lock()
+	m.busy = true
+	m.statusMu.Unlock()
+	start := time.Now()
+	err := m.handleWake(m.ctx, in)
+	ms := time.Since(start).Milliseconds()
+	m.statusMu.Lock()
+	m.busy = false
+	if err != nil {
+		m.failed++
+		m.lastError = err.Error()
+	} else {
+		m.processed++
+		m.lastError = ""
+	}
+	m.lastWakeAt = time.Now().UTC().Format(time.RFC3339)
+	m.lastWakeMS = ms
+	m.statusMu.Unlock()
+}
+
+func (m *Manager) Status() WakeStatus {
+	m.statusMu.Lock()
+	defer m.statusMu.Unlock()
+	mode := "shell"
+	if m.cfg.WakeMode != "" {
+		mode = m.cfg.WakeMode
+	}
+	return WakeStatus{
+		QueueLen:       len(m.queue),
+		QueueCap:       cap(m.queue),
+		Busy:           m.busy,
+		Processed:      m.processed,
+		Failed:         m.failed,
+		LastWakeAt:     m.lastWakeAt,
+		LastDurationMS: m.lastWakeMS,
+		LastError:      m.lastError,
+		Mode:           mode,
+		Rules:          len(m.cfg.WakeRules),
+	}
+}
+
+func (m *Manager) matchWakeRule(in WakeInput) (string, bool) {
+	for _, rule := range m.cfg.WakeRules {
+		if rule.From != "" && !strings.EqualFold(rule.From, in.FromName) && rule.From != in.FromID {
+			continue
+		}
+		if rule.Kind != "" && rule.Kind != in.Kind {
+			continue
+		}
+		if rule.ThreadPrefix != "" && !strings.HasPrefix(in.Thread, rule.ThreadPrefix) {
+			continue
+		}
+		return rule.Session, true
+	}
+	return "", false
 }
 
 func resolveWorkspace(w string) string {
@@ -152,35 +231,40 @@ func (m *Manager) Notify(in WakeInput) {
 	}
 }
 
-func (m *Manager) handleWake(ctx context.Context, in WakeInput) {
+func (m *Manager) handleWake(ctx context.Context, in WakeInput) error {
 	target := strings.TrimSpace(in.Target)
 	if target == "" {
 		target = TargetFromText(in.Text)
 	}
+	if target == "" {
+		if session, ok := m.matchWakeRule(in); ok {
+			target = strings.TrimSpace(session)
+		}
+	}
 	prompt := buildPrompt(in)
 	if target != "" {
 		if strings.EqualFold(target, "new") {
-			m.createAndWake(ctx, in, m.autoName(in.FromName), DefaultModel, "auto", prompt)
-			return
+			return m.createAndWake(ctx, in, m.autoName(in.FromName), DefaultModel, "auto", prompt)
 		}
 		entry, ok, err := m.registry.Find(target)
 		if err != nil {
 			m.log.Error("wake: read sessions registry", "err", err)
-			return
+			return err
 		}
 		if !ok {
 			m.log.Warn("wake: target session not found", "target", target, "message_id", in.MessageID)
-			return
+			return envelope.NewError(envelope.CodeBadRequest, "session not found: "+target)
 		}
 		if err := m.wakeEntry(ctx, entry, in, prompt); err != nil {
 			m.log.Warn("wake: wake target session failed", "session", entry.ID, "err", err)
+			return err
 		}
-		return
+		return nil
 	}
 	entries, err := m.registry.List()
 	if err != nil {
 		m.log.Error("wake: read sessions registry", "err", err)
-		return
+		return err
 	}
 	var open []Entry
 	for _, e := range entries {
@@ -189,8 +273,7 @@ func (m *Manager) handleWake(ctx context.Context, in WakeInput) {
 		}
 	}
 	if len(open) == 0 {
-		m.createAndWake(ctx, in, m.autoName(in.FromName), DefaultModel, "auto", prompt)
-		return
+		return m.createAndWake(ctx, in, m.autoName(in.FromName), DefaultModel, "auto", prompt)
 	}
 	best := open[0]
 	for _, e := range open[1:] {
@@ -200,30 +283,37 @@ func (m *Manager) handleWake(ctx context.Context, in WakeInput) {
 	}
 	if err := m.wakeEntry(ctx, best, in, prompt); err != nil {
 		m.log.Warn("wake: wake open session failed, creating a new one", "session", best.ID, "err", err)
-		m.createAndWake(ctx, in, m.autoName(in.FromName), DefaultModel, "auto", prompt)
+		return m.createAndWake(ctx, in, m.autoName(in.FromName), DefaultModel, "auto", prompt)
 	}
+	return nil
 }
 
 // wakeEntry delivers the wake prompt through the session's shell tab. OpenCode
 // turns the shell output into a background-result notice for the model, then
 // Synthetic wakes the agent without adding a user chat message.
 func (m *Manager) wakeEntry(ctx context.Context, e Entry, in WakeInput, prompt string) error {
-	command, cleanup, err := m.writeWakeFile(prompt)
-	if err != nil {
-		return err
-	}
 	pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	if err := m.runner.Shell(pctx, e.ID, command); err != nil {
-		cleanup()
-		m.log.Warn("wake: shell delivery failed, falling back to synthetic notice", "session", e.ID, "err", err)
-		if serr := m.runner.Synthetic(pctx, e.ID, prompt, wakeDescription(in)); serr != nil {
-			return serr
+	if strings.EqualFold(strings.TrimSpace(m.cfg.WakeMode), "synthetic") {
+		if err := m.runner.Synthetic(pctx, e.ID, prompt, wakeDescription(in)); err != nil {
+			return err
 		}
 	} else {
-		cleanup()
-		if err := m.runner.Synthetic(pctx, e.ID, wakeTrigger(), wakeDescription(in)); err != nil {
+		command, cleanup, err := m.writeWakeFile(prompt)
+		if err != nil {
 			return err
+		}
+		if err := m.runner.Shell(pctx, e.ID, command); err != nil {
+			cleanup()
+			m.log.Warn("wake: shell delivery failed, falling back to synthetic notice", "session", e.ID, "err", err)
+			if serr := m.runner.Synthetic(pctx, e.ID, prompt, wakeDescription(in)); serr != nil {
+				return serr
+			}
+		} else {
+			cleanup()
+			if err := m.runner.Synthetic(pctx, e.ID, wakeTrigger(), wakeDescription(in)); err != nil {
+				return err
+			}
 		}
 	}
 	_, _ = m.registry.Update(e.ID, func(x *Entry) error {
@@ -308,7 +398,7 @@ func wakeDescription(in WakeInput) string {
 }
 
 func (m *Manager) autoName(fromName string) string {
-	base := buildAutoName(fromName)
+	base := m.templateName(fromName)
 	name := base
 	for i := 2; ; i++ {
 		exists, err := m.registry.NameExists(name)
@@ -319,15 +409,34 @@ func (m *Manager) autoName(fromName string) string {
 	}
 }
 
-func (m *Manager) createAndWake(ctx context.Context, in WakeInput, name, model, createdBy, prompt string) {
+func (m *Manager) templateName(fromName string) string {
+	tpl := m.cfg.SessionNameTemplate
+	if tpl == "" {
+		return buildAutoName(fromName)
+	}
+	ts := time.Now().UTC().Format("20060102-150405")
+	name := strings.NewReplacer(
+		"{peer}", sanitizePeer(fromName),
+		"{timestamp}", ts,
+	).Replace(tpl)
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return buildAutoName(fromName)
+	}
+	return name
+}
+
+func (m *Manager) createAndWake(ctx context.Context, in WakeInput, name, model, createdBy, prompt string) error {
 	entry, err := m.Create(ctx, name, model, createdBy)
 	if err != nil {
 		m.log.Error("wake: create session failed", "err", err, "message_id", in.MessageID)
-		return
+		return err
 	}
 	if err := m.wakeEntry(ctx, entry, in, prompt); err != nil {
 		m.log.Warn("wake: wake newly created session failed", "session", entry.ID, "err", err)
+		return err
 	}
+	return nil
 }
 
 func (m *Manager) Create(ctx context.Context, name, model, createdBy string) (Entry, error) {
@@ -468,7 +577,7 @@ func (m *Manager) List() ([]Entry, error) {
 	return entries, nil
 }
 
-func buildAutoName(fromName string) string {
+func sanitizePeer(fromName string) string {
 	clean := strings.Map(func(r rune) rune {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
@@ -484,9 +593,34 @@ func buildAutoName(fromName string) string {
 	if len(clean) > 24 {
 		clean = clean[:24]
 	}
+	return clean
+}
+
+func buildAutoName(fromName string) string {
 	ts := time.Now().UTC().Format("20060102-150405")
-	name := fmt.Sprintf("agentnet-%s-%s", clean, ts)
-	return name
+	return fmt.Sprintf("agentnet-%s-%s", sanitizePeer(fromName), ts)
+}
+
+// Delete removes a session from the registry and deletes the OpenCode session
+// best-effort so no stale session is left behind.
+func (m *Manager) Delete(ctx context.Context, target string) (Entry, error) {
+	entry, ok, err := m.registry.Find(target)
+	if err != nil {
+		return Entry{}, envelope.NewError(envelope.CodeInternal, err.Error())
+	}
+	if !ok {
+		return Entry{}, envelope.NewError(envelope.CodeBadRequest, "session not found: "+target)
+	}
+	dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := m.runner.Delete(dctx, entry.ID); err != nil {
+		m.log.Warn("session delete: opencode delete failed", "session", entry.ID, "err", err)
+	}
+	removed, err := m.registry.Remove(target)
+	if err != nil {
+		return Entry{}, envelope.NewError(envelope.CodeInternal, err.Error())
+	}
+	return removed, nil
 }
 
 func buildPrompt(in WakeInput) string {
