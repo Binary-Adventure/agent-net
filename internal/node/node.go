@@ -1305,7 +1305,20 @@ func (n *Node) requestWithProgress(ctx context.Context, to, method string, body 
 	if peer.Addr == "" && n.netClient != nil {
 		return n.requestNetwork(ctx, env)
 	}
+	done := make(chan struct{})
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				cctx, ccancel := context.WithTimeout(context.Background(), 2*time.Second)
+				_ = n.emit(cctx, envelope.NewID(), env.To, "sys.cancel", map[string]string{"id": env.ID})
+				ccancel()
+			case <-done:
+			}
+		}()
+	}
 	out, status, err := n.do(ctx, peer, env)
+	close(done)
 	if err != nil {
 		return nil, err
 	}
