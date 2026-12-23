@@ -560,17 +560,22 @@ func (n *Node) handleInfo(ctx context.Context, from string, body json.RawMessage
 		"version": envelope.Version,
 		"proto":   envelope.Proto,
 		"methods": n.methods(),
+		"features": []string{
+			"signed-envelopes", "gzip", "http2", "metrics", "wake_status",
+			"session_delete", "inbox_search", "inbox_receipts", "thread_summary", "group_send",
+		},
 	}, nil
 }
 
 type agentMsgBody struct {
-	Mailbox string          `json:"mailbox,omitempty"`
-	Kind    string          `json:"kind,omitempty"`
-	Thread  string          `json:"thread,omitempty"`
-	ReplyTo string          `json:"reply_to,omitempty"`
-	Session string          `json:"session,omitempty"`
-	Text    string          `json:"text,omitempty"`
-	Data    json.RawMessage `json:"data,omitempty"`
+	Mailbox  string          `json:"mailbox,omitempty"`
+	Kind     string          `json:"kind,omitempty"`
+	Thread   string          `json:"thread,omitempty"`
+	ReplyTo  string          `json:"reply_to,omitempty"`
+	Session  string          `json:"session,omitempty"`
+	Text     string          `json:"text,omitempty"`
+	Data     json.RawMessage `json:"data,omitempty"`
+	Priority string          `json:"priority,omitempty"`
 }
 
 func (n *Node) handleAgentMsg(ctx context.Context, from string, body json.RawMessage) (any, error) {
@@ -595,6 +600,14 @@ func (n *Node) handleAgentMsg(ctx context.Context, from string, body json.RawMes
 	default:
 		return nil, envelope.NewError(envelope.CodeBadRequest, "invalid kind: "+m.Kind)
 	}
+	if m.Priority == "" {
+		m.Priority = "normal"
+	}
+	switch m.Priority {
+	case "low", "normal", "high":
+	default:
+		return nil, envelope.NewError(envelope.CodeBadRequest, "invalid priority")
+	}
 	if len(m.Text)+len(m.Data) > maxAgentMsgBytes {
 		return nil, envelope.NewError(envelope.CodeTooLarge, "text + data exceeds 256 KiB")
 	}
@@ -616,6 +629,7 @@ func (n *Node) handleAgentMsg(ctx context.Context, from string, body json.RawMes
 		Session:    m.Session,
 		Text:       m.Text,
 		Data:       m.Data,
+		Priority:   m.Priority,
 		ReceivedAt: time.Now().UTC(),
 	}
 	deliverStart := time.Now()
@@ -710,6 +724,15 @@ func (n *Node) Resolve(to string) (config.Peer, bool) {
 
 func (n *Node) Inbox() *inbox.Store {
 	return n.inbox
+}
+
+// Groups returns a deep copy of the configured named peer groups.
+func (n *Node) Groups() map[string][]string {
+	out := make(map[string][]string, len(n.cfg.Groups))
+	for name, members := range n.cfg.Groups {
+		out[name] = append([]string(nil), members...)
+	}
+	return out
 }
 
 func (n *Node) WaitMax() time.Duration {
@@ -1049,13 +1072,14 @@ func (n *Node) SendMessage(ctx context.Context, to string, m tools.OutgoingMessa
 		kind = "message"
 	}
 	body := agentMsgBody{
-		Mailbox: mailbox,
-		Kind:    kind,
-		Thread:  thread,
-		ReplyTo: m.ReplyTo,
-		Session: m.Session,
-		Text:    m.Text,
-		Data:    m.Data,
+		Mailbox:  mailbox,
+		Kind:     kind,
+		Thread:   thread,
+		ReplyTo:  m.ReplyTo,
+		Session:  m.Session,
+		Text:     m.Text,
+		Data:     m.Data,
+		Priority: m.Priority,
 	}
 	toLabel := to
 	if p, ok := n.Resolve(to); ok {

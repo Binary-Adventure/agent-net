@@ -33,6 +33,7 @@ func TestValidate(t *testing.T) {
 	lan := base()
 	lan.Listen = "192.168.1.10:7420"
 	lan.Peers[0] = Peer{Name: "b", ID: testPeerID, Addr: "192.168.1.11:7420"}
+	lan.Groups = map[string][]string{"team": {"b", testPeerID}}
 	if err := lan.Validate(); err != nil {
 		t.Fatalf("LAN config rejected by Validate: %v", err)
 	}
@@ -68,6 +69,13 @@ func TestValidate(t *testing.T) {
 		{"allow peer with space", func(c *Config) { c.AllowPeers = []string{"a b"} }},
 		{"deny peer with control char", func(c *Config) { c.DenyPeers = []string{"a\nb"} }},
 		{"empty deny peer", func(c *Config) { c.DenyPeers = []string{""} }},
+		{"empty group name", func(c *Config) { c.Groups = map[string][]string{"": {"b"}} }},
+		{"group name with space", func(c *Config) { c.Groups = map[string][]string{"a b": {"b"}} }},
+		{"group name with control char", func(c *Config) { c.Groups = map[string][]string{"a\nb": {"b"}} }},
+		{"group without members", func(c *Config) { c.Groups = map[string][]string{"team": {}} }},
+		{"group empty member", func(c *Config) { c.Groups = map[string][]string{"team": {"b", ""}} }},
+		{"group member with space", func(c *Config) { c.Groups = map[string][]string{"team": {"b c"}} }},
+		{"group member with control char", func(c *Config) { c.Groups = map[string][]string{"team": {"b\tc"}} }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

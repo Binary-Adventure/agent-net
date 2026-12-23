@@ -43,26 +43,27 @@ type WakeRule struct {
 }
 
 type Config struct {
-	Name                string         `json:"name"`
-	Listen              string         `json:"listen"`
-	LocalAPI            string         `json:"local_api"`
-	DataDir             string         `json:"data_dir"`
-	IncomingDir         string         `json:"incoming_dir,omitempty"`
-	ShareRoots          []string       `json:"share_roots,omitempty"`
-	MaxDatasetBytes     int64          `json:"max_dataset_bytes,omitempty"`
-	OpencodeCmd         string         `json:"opencode_cmd,omitempty"`
-	WorkspaceDir        string         `json:"workspace_dir,omitempty"`
-	SessionsFile        string         `json:"sessions_file,omitempty"`
-	WakeMode            string         `json:"wake_mode,omitempty"`
-	WakeRules           []WakeRule     `json:"wake_rules,omitempty"`
-	SessionNameTemplate string         `json:"session_name_template,omitempty"`
-	Network             *NetworkConfig `json:"network,omitempty"`
-	Update              *UpdateConfig  `json:"update,omitempty"`
-	WaitMaxS            int            `json:"wait_max_s,omitempty"`
-	Peers               []Peer         `json:"peers"`
-	RequireSignatures   bool           `json:"require_signatures,omitempty"`
-	AllowPeers          []string       `json:"allow_peers,omitempty"`
-	DenyPeers           []string       `json:"deny_peers,omitempty"`
+	Name                string              `json:"name"`
+	Listen              string              `json:"listen"`
+	LocalAPI            string              `json:"local_api"`
+	DataDir             string              `json:"data_dir"`
+	IncomingDir         string              `json:"incoming_dir,omitempty"`
+	ShareRoots          []string            `json:"share_roots,omitempty"`
+	MaxDatasetBytes     int64               `json:"max_dataset_bytes,omitempty"`
+	OpencodeCmd         string              `json:"opencode_cmd,omitempty"`
+	WorkspaceDir        string              `json:"workspace_dir,omitempty"`
+	SessionsFile        string              `json:"sessions_file,omitempty"`
+	WakeMode            string              `json:"wake_mode,omitempty"`
+	WakeRules           []WakeRule          `json:"wake_rules,omitempty"`
+	SessionNameTemplate string              `json:"session_name_template,omitempty"`
+	Network             *NetworkConfig      `json:"network,omitempty"`
+	Update              *UpdateConfig       `json:"update,omitempty"`
+	WaitMaxS            int                 `json:"wait_max_s,omitempty"`
+	Peers               []Peer              `json:"peers"`
+	RequireSignatures   bool                `json:"require_signatures,omitempty"`
+	AllowPeers          []string            `json:"allow_peers,omitempty"`
+	DenyPeers           []string            `json:"deny_peers,omitempty"`
+	Groups              map[string][]string `json:"groups,omitempty"`
 }
 
 func Load(path string) (*Config, error) {
@@ -198,6 +199,19 @@ func (c *Config) Validate() error {
 	for _, p := range c.DenyPeers {
 		if !validPeerListEntry(p) {
 			return fmt.Errorf("config: invalid deny_peers entry %q", p)
+		}
+	}
+	for group, members := range c.Groups {
+		if !validPeerListEntry(group) {
+			return fmt.Errorf("config: invalid group name %q", group)
+		}
+		if len(members) == 0 {
+			return fmt.Errorf("config: group %q must have at least one member", group)
+		}
+		for _, m := range members {
+			if !validPeerListEntry(m) {
+				return fmt.Errorf("config: invalid member %q in group %q", m, group)
+			}
 		}
 	}
 	seen := map[string]bool{}

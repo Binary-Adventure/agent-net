@@ -563,6 +563,171 @@ func TestWakeStatusAndSessionDeleteTools(t *testing.T) {
 	}
 }
 
+func TestInboxSearchSummaryReceiptsAndGroups(t *testing.T) {
+	addrs := testutil.FreeAddrs(t, 4)
+	cfgA := &config.Config{
+		Name:     "a",
+		Listen:   addrs[0],
+		LocalAPI: addrs[1],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+		Peers:    []config.Peer{{Name: "b", Addr: addrs[2]}},
+	}
+	cfgB := &config.Config{
+		Name:     "b",
+		Listen:   addrs[2],
+		LocalAPI: addrs[3],
+		DataDir:  t.TempDir(),
+		WaitMaxS: 120,
+		Peers:    []config.Peer{{Name: "a", Addr: addrs[0]}},
+		Groups:   map[string][]string{"team": {"a", "ghost"}},
+	}
+	a := testutil.StartNode(t, cfgA)
+	b := testutil.StartNode(t, cfgB)
+	token, err := localapi.LoadToken(cfgB.DataDir)
+	if err != nil {
+		t.Fatalf("load token: %v", err)
+	}
+	clientB := localapi.NewClient("http://"+b.LocalAPIAddr(), token)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	g := b.Groups()
+	if len(g["team"]) != 2 || g["team"][0] != "a" || g["team"][1] != "ghost" {
+		t.Fatalf("Groups() = %v", g)
+	}
+	g["team"][0] = "mutated"
+	if got := b.Groups()["team"][0]; got != "a" {
+		t.Fatalf("Groups() shares memory: got %q, want a", got)
+	}
+
+	raw, err := a.Request(ctx, "b", "sys.info", nil)
+	if err != nil {
+		t.Fatalf("sys.info: %v", err)
+	}
+	var info struct {
+		Features []string `json:"features"`
+	}
+	if err := json.Unmarshal(raw, &info); err != nil {
+		t.Fatalf("decode sys.info: %v", err)
+	}
+	feats := map[string]bool{}
+	for _, f := range info.Features {
+		feats[f] = true
+	}
+	for _, want := range []string{"inbox_search", "inbox_receipts", "thread_summary", "group_send"} {
+		if !feats[want] {
+			t.Errorf("sys.info features missing %q: %v", want, info.Features)
+		}
+	}
+
+	id, thread, err := a.SendMessage(ctx, "b", tools.OutgoingMessage{Thread: "th1", Text: "hello search", Priority: "high"})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if thread != "th1" {
+		t.Fatalf("thread = %q, want th1", thread)
+	}
+
+	raw, err = clientB.Call(ctx, "inbox_search", map[string]any{"thread": "th1", "query": "SEARCH"})
+	if err != nil {
+		t.Fatalf("inbox_search: %v", err)
+	}
+	var found []inbox.Message
+	if err := json.Unmarshal(raw, &found); err != nil {
+		t.Fatalf("decode inbox_search: %v (%s)", err, raw)
+	}
+	if len(found) != 1 || found[0].ID != id || found[0].Priority != "high" || found[0].Text != "hello search" {
+		t.Fatalf("inbox_search = %+v, want message %s", found, id)
+	}
+	raw, err = clientB.Call(ctx, "inbox_search", map[string]any{"thread": "none"})
+	if err != nil || string(bytes.TrimSpace(raw)) != "[]" {
+		t.Fatalf("empty inbox_search = %s, %v; want []", raw, err)
+	}
+
+	raw, err = clientB.Call(ctx, "thread_summary", map[string]any{"thread": "th1"})
+	if err != nil {
+		t.Fatalf("thread_summary: %v", err)
+	}
+	var sum inbox.ThreadSummary
+	if err := json.Unmarshal(raw, &sum); err != nil {
+		t.Fatalf("decode thread_summary: %v (%s)", err, raw)
+	}
+	if sum.Count != 1 || sum.LastID != id || sum.LastText != "hello search" || len(sum.Participants) != 1 || sum.Participants[0] != "a" {
+		t.Fatalf("thread_summary = %+v", sum)
+	}
+	if _, err := clientB.Call(ctx, "thread_summary", map[string]any{}); err == nil {
+		t.Fatalf("thread_summary without thread succeeded")
+	}
+
+	receipts := func() map[string]inbox.Receipt {
+		t.Helper()
+		raw, err := clientB.Call(ctx, "inbox_receipts", map[string]any{"ids": []string{id}})
+		if err != nil {
+			t.Fatalf("inbox_receipts: %v", err)
+		}
+		var out map[string]inbox.Receipt
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode inbox_receipts: %v (%s)", err, raw)
+		}
+		return out
+	}
+	if r := receipts(); len(r) != 1 || r[id].Status != "delivered" || r[id].Mailbox != "default" {
+		t.Fatalf("receipts after send = %+v, want delivered", r)
+	}
+	if _, err := clientB.Call(ctx, "inbox_wait", map[string]any{"thread": "th1", "max": 1, "timeout_s": 1}); err != nil {
+		t.Fatalf("inbox_wait: %v", err)
+	}
+	if r := receipts(); len(r) != 1 || r[id].Status != "leased" {
+		t.Fatalf("receipts after wait = %+v, want leased", r)
+	}
+	if _, err := clientB.Call(ctx, "inbox_ack", map[string]any{"ids": []string{id}}); err != nil {
+		t.Fatalf("inbox_ack: %v", err)
+	}
+	if r := receipts(); len(r) != 1 || r[id].Status != "acked" || r[id].Mailbox != "default" {
+		t.Fatalf("receipts after ack = %+v, want acked", r)
+	}
+
+	raw, err = clientB.Call(ctx, "group_send", map[string]any{"group": "team", "text": "broadcast", "priority": "low"})
+	if err != nil {
+		t.Fatalf("group_send: %v", err)
+	}
+	var gr struct {
+		Group string `json:"group"`
+		Sent  []struct {
+			To     string `json:"to"`
+			ID     string `json:"id"`
+			Thread string `json:"thread"`
+		} `json:"sent"`
+		Errors []struct {
+			To    string `json:"to"`
+			Error string `json:"error"`
+		} `json:"errors"`
+	}
+	if err := json.Unmarshal(raw, &gr); err != nil {
+		t.Fatalf("decode group_send: %v (%s)", err, raw)
+	}
+	if gr.Group != "team" || len(gr.Sent) != 1 || gr.Sent[0].To != "a" || gr.Sent[0].ID == "" {
+		t.Fatalf("group_send sent = %+v", gr)
+	}
+	if len(gr.Errors) != 1 || gr.Errors[0].To != "ghost" || gr.Errors[0].Error == "" {
+		t.Fatalf("group_send errors = %+v", gr.Errors)
+	}
+	delivered, err := a.Inbox().List(inbox.ListOpts{Mailbox: "default", Thread: gr.Sent[0].Thread})
+	if err != nil || len(delivered) != 1 || delivered[0].Text != "broadcast" || delivered[0].Priority != "low" {
+		t.Fatalf("group broadcast on a = %+v, %v", delivered, err)
+	}
+	if _, err := clientB.Call(ctx, "group_send", map[string]any{"group": "nope", "text": "x"}); err == nil || !strings.Contains(err.Error(), "unknown group") {
+		t.Fatalf("group_send unknown group err = %v, want unknown group", err)
+	}
+	if _, err := clientB.Call(ctx, "msg_send", map[string]any{"to": "a", "text": "x", "priority": "urgent"}); err == nil || !strings.Contains(err.Error(), "invalid priority") {
+		t.Fatalf("msg_send invalid priority err = %v, want invalid priority", err)
+	}
+	if err := a.Emit(ctx, "b", "agent.msg", map[string]any{"text": "x", "priority": "urgent"}); err == nil || !strings.Contains(err.Error(), "invalid priority") {
+		t.Fatalf("agent.msg invalid priority err = %v, want invalid priority", err)
+	}
+}
+
 func TestLocalAPIAuth(t *testing.T) {
 	_, b, cfgB := startPair(t)
 	url := "http://" + b.LocalAPIAddr() + "/local/v1/call/peers_list"

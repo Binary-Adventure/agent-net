@@ -49,6 +49,7 @@ func Definitions() []Definition {
 					"reply_to": map[string]any{"type": "string", "description": "Message id being replied to"},
 					"session":  map[string]any{"type": "string", "description": "Optional target session id/name on the receiver, or \"new\" to force a new session"},
 					"data":     map[string]any{"type": "object", "description": "Small JSON payload (with text <= 256 KiB)"},
+					"priority": map[string]any{"type": "string", "enum": []string{"low", "normal", "high"}, "default": "normal", "description": "Delivery priority: inbox_wait returns high before normal before low"},
 				},
 				"required": []string{"to"},
 			},
@@ -203,6 +204,73 @@ func Definitions() []Definition {
 				"type":                 "object",
 				"properties":           map[string]any{},
 				"additionalProperties": false,
+			},
+		},
+		{
+			Name: "inbox_search",
+			Description: "Search unacked messages in a mailbox without leasing them (newest first): filter by thread, from (peer name/id case-insensitive or node id exact), kind and case-insensitive query substring in id, text, sender name or thread. " +
+				"limit defaults to 50, cap 500. Use before inbox_wait to inspect backlog or history. " +
+				ModelLimitNote,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mailbox": map[string]any{"type": "string", "default": "default"},
+					"thread":  map[string]any{"type": "string", "description": "Only messages of this exact thread"},
+					"from":    map[string]any{"type": "string", "description": "Sender node id or peer name (case-insensitive)"},
+					"kind":    map[string]any{"type": "string", "enum": []string{"message", "command", "reply"}},
+					"query":   map[string]any{"type": "string", "description": "Case-insensitive substring in id, text, sender name or thread"},
+					"limit":   map[string]any{"type": "integer", "default": 50, "description": "Max messages (cap 500)"},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name: "thread_summary",
+			Description: "Summarize unacked messages of one thread: mailbox, thread, count, sorted unique participants, first_at, last_at, last_text, last_id. " +
+				"Empty thread returns count 0. " +
+				ModelLimitNote,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mailbox": map[string]any{"type": "string", "default": "default"},
+					"thread":  map[string]any{"type": "string", "description": "Thread id"},
+				},
+				"required":             []string{"thread"},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name:        "inbox_receipts",
+			Description: "Show delivery receipts per message id: mailbox, status (delivered|leased|acked) and time of the latest event. Omit ids for all known messages. " + ModelLimitNote,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"ids": map[string]any{
+						"type":  "array",
+						"items": map[string]any{"type": "string"},
+					},
+				},
+				"additionalProperties": false,
+			},
+		},
+		{
+			Name: "group_send",
+			Description: "Send the same message to every member of a configured peer group (groups come from this node's config). " +
+				"Returns group, sent [{to, id, thread}] and errors [{to, error}] per member; one failed member does not stop the rest. " +
+				"kind, priority, mailbox and data follow msg_send. " +
+				ModelLimitNote,
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"group":    map[string]any{"type": "string", "description": "Configured group name"},
+					"text":     map[string]any{"type": "string", "description": "Message text (max 256 KiB with data)"},
+					"kind":     map[string]any{"type": "string", "enum": []string{"message", "command", "reply"}, "default": "message"},
+					"mailbox":  map[string]any{"type": "string", "default": "default"},
+					"thread":   map[string]any{"type": "string", "description": "Thread id; defaults to each message id"},
+					"priority": map[string]any{"type": "string", "enum": []string{"low", "normal", "high"}, "default": "normal"},
+					"data":     map[string]any{"type": "object", "description": "Small JSON payload (with text <= 256 KiB)"},
+				},
+				"required": []string{"group"},
 			},
 		},
 	}

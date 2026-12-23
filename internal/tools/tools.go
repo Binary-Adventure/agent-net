@@ -19,13 +19,14 @@ const maxAgentMsgBytes = 256 << 10
 
 // OutgoingMessage is the tool-level view of an agent.msg event.
 type OutgoingMessage struct {
-	Kind    string
-	Thread  string
-	ReplyTo string
-	Mailbox string
-	Session string
-	Text    string
-	Data    json.RawMessage
+	Kind     string
+	Thread   string
+	ReplyTo  string
+	Mailbox  string
+	Session  string
+	Text     string
+	Data     json.RawMessage
+	Priority string
 }
 
 // Backend is the part of the node the tools need; *node.Node implements it.
@@ -45,6 +46,7 @@ type Backend interface {
 	SessionDelete(ctx context.Context, to, id string) (string, sessions.Entry, error)
 	UpdateStatus() update.Status
 	WakeStatus() sessions.WakeStatus
+	Groups() map[string][]string
 }
 
 type Handler func(ctx context.Context, args json.RawMessage) (any, error)
@@ -70,6 +72,10 @@ func New(b Backend) *Registry {
 	r.handlers["session_delete"] = r.sessionDelete
 	r.handlers["update_status"] = r.updateStatus
 	r.handlers["wake_status"] = r.wakeStatus
+	r.handlers["inbox_search"] = r.inboxSearch
+	r.handlers["thread_summary"] = r.threadSummary
+	r.handlers["inbox_receipts"] = r.inboxReceipts
+	r.handlers["group_send"] = r.groupSend
 	return r
 }
 
@@ -125,14 +131,15 @@ func (r *Registry) peersList(ctx context.Context, args json.RawMessage) (any, er
 }
 
 type msgSendArgs struct {
-	To      string          `json:"to"`
-	Text    string          `json:"text"`
-	Kind    string          `json:"kind"`
-	Mailbox string          `json:"mailbox"`
-	Thread  string          `json:"thread"`
-	ReplyTo string          `json:"reply_to"`
-	Session string          `json:"session"`
-	Data    json.RawMessage `json:"data"`
+	To       string          `json:"to"`
+	Text     string          `json:"text"`
+	Kind     string          `json:"kind"`
+	Mailbox  string          `json:"mailbox"`
+	Thread   string          `json:"thread"`
+	ReplyTo  string          `json:"reply_to"`
+	Session  string          `json:"session"`
+	Data     json.RawMessage `json:"data"`
+	Priority string          `json:"priority"`
 }
 
 func (r *Registry) msgSend(ctx context.Context, args json.RawMessage) (any, error) {
@@ -146,45 +153,67 @@ func (r *Registry) msgSend(ctx context.Context, args json.RawMessage) (any, erro
 	if _, ok := r.b.Resolve(a.To); !ok {
 		return nil, envelope.NewError(envelope.CodeBadRequest, "unknown peer: "+a.To)
 	}
-	if a.Kind == "" {
-		a.Kind = "message"
-	}
-	switch a.Kind {
-	case "message", "command", "reply":
-	default:
-		return nil, envelope.NewError(envelope.CodeBadRequest, "invalid kind: "+a.Kind)
-	}
-	if a.Mailbox == "" {
-		a.Mailbox = "default"
-	}
-	if !inbox.ValidMailbox(a.Mailbox) {
-		return nil, envelope.NewError(envelope.CodeBadRequest, "invalid mailbox")
-	}
-	if a.Text == "" && len(a.Data) == 0 {
-		return nil, envelope.NewError(envelope.CodeBadRequest, "text or data is required")
-	}
-	if len(a.Data) > 0 && !json.Valid(a.Data) {
-		return nil, envelope.NewError(envelope.CodeBadRequest, "data must be valid JSON")
-	}
-	if len(a.Text)+len(a.Data) > maxAgentMsgBytes {
-		return nil, envelope.NewError(envelope.CodeTooLarge, "text + data exceeds 256 KiB")
+	if err := validateMessage(&a.Kind, &a.Mailbox, a.Text, a.Data); err != nil {
+		return nil, err
 	}
 	if len(a.Session) > 256 || strings.ContainsAny(a.Session, "\r\n") {
 		return nil, envelope.NewError(envelope.CodeBadRequest, "invalid session target (max 256 chars, single line)")
 	}
+	if err := validatePriority(&a.Priority); err != nil {
+		return nil, err
+	}
 	id, thread, err := r.b.SendMessage(ctx, a.To, OutgoingMessage{
-		Kind:    a.Kind,
-		Thread:  a.Thread,
-		ReplyTo: a.ReplyTo,
-		Mailbox: a.Mailbox,
-		Session: a.Session,
-		Text:    a.Text,
-		Data:    a.Data,
+		Kind:     a.Kind,
+		Thread:   a.Thread,
+		ReplyTo:  a.ReplyTo,
+		Mailbox:  a.Mailbox,
+		Session:  a.Session,
+		Text:     a.Text,
+		Data:     a.Data,
+		Priority: a.Priority,
 	})
 	if err != nil {
 		return nil, err
 	}
 	return map[string]string{"id": id, "thread": thread}, nil
+}
+
+func validateMessage(kind, mailbox *string, text string, data json.RawMessage) error {
+	if *kind == "" {
+		*kind = "message"
+	}
+	switch *kind {
+	case "message", "command", "reply":
+	default:
+		return envelope.NewError(envelope.CodeBadRequest, "invalid kind: "+*kind)
+	}
+	if *mailbox == "" {
+		*mailbox = "default"
+	}
+	if !inbox.ValidMailbox(*mailbox) {
+		return envelope.NewError(envelope.CodeBadRequest, "invalid mailbox")
+	}
+	if text == "" && len(data) == 0 {
+		return envelope.NewError(envelope.CodeBadRequest, "text or data is required")
+	}
+	if len(data) > 0 && !json.Valid(data) {
+		return envelope.NewError(envelope.CodeBadRequest, "data must be valid JSON")
+	}
+	if len(text)+len(data) > maxAgentMsgBytes {
+		return envelope.NewError(envelope.CodeTooLarge, "text + data exceeds 256 KiB")
+	}
+	return nil
+}
+
+func validatePriority(priority *string) error {
+	if *priority == "" {
+		*priority = "normal"
+	}
+	switch *priority {
+	case "low", "normal", "high":
+		return nil
+	}
+	return envelope.NewError(envelope.CodeBadRequest, "invalid priority")
 }
 
 type inboxWaitArgs struct {
@@ -258,6 +287,127 @@ func (r *Registry) inboxAck(ctx context.Context, args json.RawMessage) (any, err
 		return nil, err
 	}
 	return map[string]int{"acked": acked}, nil
+}
+
+func (r *Registry) inboxSearch(ctx context.Context, args json.RawMessage) (any, error) {
+	var a struct {
+		Mailbox string `json:"mailbox"`
+		Thread  string `json:"thread"`
+		From    string `json:"from"`
+		Kind    string `json:"kind"`
+		Query   string `json:"query"`
+		Limit   int    `json:"limit"`
+	}
+	if err := decodeArgs(args, &a); err != nil {
+		return nil, err
+	}
+	if a.Mailbox == "" {
+		a.Mailbox = "default"
+	}
+	if !inbox.ValidMailbox(a.Mailbox) {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "invalid mailbox")
+	}
+	if a.Limit < 0 {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "limit must not be negative")
+	}
+	msgs, err := r.b.Inbox().List(inbox.ListOpts{
+		Mailbox: a.Mailbox,
+		Thread:  a.Thread,
+		From:    a.From,
+		Kind:    a.Kind,
+		Query:   a.Query,
+		Limit:   a.Limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if msgs == nil {
+		msgs = []inbox.Message{}
+	}
+	return msgs, nil
+}
+
+func (r *Registry) threadSummary(ctx context.Context, args json.RawMessage) (any, error) {
+	var a struct {
+		Mailbox string `json:"mailbox"`
+		Thread  string `json:"thread"`
+	}
+	if err := decodeArgs(args, &a); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(a.Thread) == "" {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "thread is required")
+	}
+	if a.Mailbox == "" {
+		a.Mailbox = "default"
+	}
+	if !inbox.ValidMailbox(a.Mailbox) {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "invalid mailbox")
+	}
+	sum, err := r.b.Inbox().ThreadSummary(a.Mailbox, a.Thread)
+	if err != nil {
+		return nil, err
+	}
+	if sum.Participants == nil {
+		sum.Participants = []string{}
+	}
+	return sum, nil
+}
+
+func (r *Registry) inboxReceipts(ctx context.Context, args json.RawMessage) (any, error) {
+	var a struct {
+		IDs []string `json:"ids"`
+	}
+	if err := decodeArgs(args, &a); err != nil {
+		return nil, err
+	}
+	return r.b.Inbox().Receipts(a.IDs), nil
+}
+
+func (r *Registry) groupSend(ctx context.Context, args json.RawMessage) (any, error) {
+	var a struct {
+		Group    string          `json:"group"`
+		Text     string          `json:"text"`
+		Kind     string          `json:"kind"`
+		Mailbox  string          `json:"mailbox"`
+		Thread   string          `json:"thread"`
+		Priority string          `json:"priority"`
+		Data     json.RawMessage `json:"data"`
+	}
+	if err := decodeArgs(args, &a); err != nil {
+		return nil, err
+	}
+	if a.Group == "" {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "group is required")
+	}
+	members, ok := r.b.Groups()[a.Group]
+	if !ok {
+		return nil, envelope.NewError(envelope.CodeBadRequest, "unknown group: "+a.Group)
+	}
+	if err := validateMessage(&a.Kind, &a.Mailbox, a.Text, a.Data); err != nil {
+		return nil, err
+	}
+	if err := validatePriority(&a.Priority); err != nil {
+		return nil, err
+	}
+	sent := make([]map[string]any, 0, len(members))
+	errs := make([]map[string]any, 0)
+	for _, member := range members {
+		id, thread, err := r.b.SendMessage(ctx, member, OutgoingMessage{
+			Kind:     a.Kind,
+			Thread:   a.Thread,
+			Mailbox:  a.Mailbox,
+			Text:     a.Text,
+			Data:     a.Data,
+			Priority: a.Priority,
+		})
+		if err != nil {
+			errs = append(errs, map[string]any{"to": member, "error": err.Error()})
+			continue
+		}
+		sent = append(sent, map[string]any{"to": member, "id": id, "thread": thread})
+	}
+	return map[string]any{"group": a.Group, "sent": sent, "errors": errs}, nil
 }
 
 type datasetSendArgs struct {

@@ -1,11 +1,13 @@
 package inbox
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -36,7 +38,35 @@ type Message struct {
 	Text       string          `json:"text,omitempty"`
 	Data       json.RawMessage `json:"data,omitempty"`
 	Dataset    *DatasetRef     `json:"dataset,omitempty"`
+	Priority   string          `json:"priority,omitempty"`
 	ReceivedAt time.Time       `json:"received_at"`
+}
+
+type Receipt struct {
+	ID      string    `json:"id"`
+	Mailbox string    `json:"mailbox"`
+	Status  string    `json:"status"`
+	At      time.Time `json:"at"`
+}
+
+type ListOpts struct {
+	Mailbox string
+	Thread  string
+	From    string
+	Kind    string
+	Query   string
+	Limit   int
+}
+
+type ThreadSummary struct {
+	Mailbox      string    `json:"mailbox"`
+	Thread       string    `json:"thread"`
+	Count        int       `json:"count"`
+	Participants []string  `json:"participants"`
+	FirstAt      time.Time `json:"first_at"`
+	LastAt       time.Time `json:"last_at"`
+	LastText     string    `json:"last_text,omitempty"`
+	LastID       string    `json:"last_id,omitempty"`
 }
 
 type WaitOpts struct {
@@ -60,6 +90,8 @@ type Store struct {
 	mu      sync.Mutex
 	leases  map[string]time.Time
 	waiters map[*waiter]struct{}
+
+	receiptMu sync.Mutex
 }
 
 func New(root string) *Store {
@@ -137,8 +169,72 @@ func (s *Store) Deliver(mailbox string, msg Message) error {
 		os.Remove(tmpName)
 		return err
 	}
+	s.appendReceipt(mailbox, msg.ID, "delivered")
 	s.notify(mailbox, msg.Thread)
 	return nil
+}
+
+func (s *Store) receiptsPath() string {
+	return filepath.Join(s.root, ".receipts.jsonl")
+}
+
+func (s *Store) appendReceipt(mailbox, id, status string) {
+	s.receiptMu.Lock()
+	defer s.receiptMu.Unlock()
+	if err := os.MkdirAll(s.root, 0o700); err != nil {
+		return
+	}
+	f, err := os.OpenFile(s.receiptsPath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	data, err := json.Marshal(Receipt{ID: id, Mailbox: mailbox, Status: status, At: s.now().UTC()})
+	if err != nil {
+		return
+	}
+	_, _ = f.Write(append(data, '\n'))
+}
+
+// Receipts returns the latest receipt per message id in file order; a non-empty
+// ids filter restricts the result to those ids.
+func (s *Store) Receipts(ids []string) map[string]Receipt {
+	s.receiptMu.Lock()
+	data, err := os.ReadFile(s.receiptsPath())
+	s.receiptMu.Unlock()
+	out := map[string]Receipt{}
+	if err != nil {
+		return out
+	}
+	want := map[string]bool{}
+	for _, id := range ids {
+		want[id] = true
+	}
+	for _, line := range bytes.Split(data, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var r Receipt
+		if json.Unmarshal(line, &r) != nil || r.ID == "" {
+			continue
+		}
+		if len(want) > 0 && !want[r.ID] {
+			continue
+		}
+		out[r.ID] = r
+	}
+	return out
+}
+
+func priorityRank(p string) int {
+	switch p {
+	case "high":
+		return 0
+	case "low":
+		return 2
+	default:
+		return 1
+	}
 }
 
 func (s *Store) notify(mailbox, thread string) {
@@ -213,7 +309,7 @@ func (s *Store) take(opt WaitOpts) ([]Message, error) {
 		return nil, err
 	}
 	now := s.now()
-	out := make([]Message, 0, opt.Max)
+	var cands []Message
 	for _, ent := range entries {
 		if ent.IsDir() {
 			continue
@@ -243,13 +339,154 @@ func (s *Store) take(opt WaitOpts) ([]Message, error) {
 		if opt.Thread != "" && m.Thread != opt.Thread {
 			continue
 		}
-		s.leases[id] = now.Add(s.lease)
-		out = append(out, m)
+		cands = append(cands, m)
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		ri, rj := priorityRank(cands[i].Priority), priorityRank(cands[j].Priority)
+		if ri != rj {
+			return ri < rj
+		}
+		if !cands[i].ReceivedAt.Equal(cands[j].ReceivedAt) {
+			return cands[i].ReceivedAt.Before(cands[j].ReceivedAt)
+		}
+		return cands[i].ID < cands[j].ID
+	})
+	if opt.Max <= 0 {
+		opt.Max = defaultMax
+	}
+	out := make([]Message, 0, opt.Max)
+	for _, m := range cands {
 		if len(out) >= opt.Max {
 			break
 		}
+		s.leases[m.ID] = now.Add(s.lease)
+		out = append(out, m)
+		s.appendReceipt(opt.Mailbox, m.ID, "leased")
 	}
 	return out, nil
+}
+
+// List scans a mailbox without leasing and returns unacked messages matching
+// the filters, newest first (tie: id ascending). Limit defaults to 50, cap 500.
+func (s *Store) List(opt ListOpts) ([]Message, error) {
+	if !ValidMailbox(opt.Mailbox) {
+		return nil, errors.New("invalid mailbox")
+	}
+	if opt.Limit <= 0 {
+		opt.Limit = 50
+	}
+	if opt.Limit > 500 {
+		opt.Limit = 500
+	}
+	all, err := s.scanMailbox(opt.Mailbox)
+	if err != nil {
+		return nil, err
+	}
+	query := strings.ToLower(opt.Query)
+	out := make([]Message, 0, opt.Limit)
+	for _, m := range all {
+		if opt.Thread != "" && m.Thread != opt.Thread {
+			continue
+		}
+		if opt.From != "" && m.From != opt.From && !strings.EqualFold(m.FromName, opt.From) {
+			continue
+		}
+		if opt.Kind != "" && m.Kind != opt.Kind {
+			continue
+		}
+		if query != "" &&
+			!strings.Contains(strings.ToLower(m.ID), query) &&
+			!strings.Contains(strings.ToLower(m.Text), query) &&
+			!strings.Contains(strings.ToLower(m.FromName), query) &&
+			!strings.Contains(strings.ToLower(m.Thread), query) {
+			continue
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].ReceivedAt.Equal(out[j].ReceivedAt) {
+			return out[i].ReceivedAt.After(out[j].ReceivedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	if len(out) > opt.Limit {
+		out = out[:opt.Limit]
+	}
+	return out, nil
+}
+
+func (s *Store) scanMailbox(mailbox string) ([]Message, error) {
+	dir := s.mailboxDir(mailbox)
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return []Message{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Message, 0, len(entries))
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasSuffix(name, ".json") || !ValidID(strings.TrimSuffix(name, ".json")) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			continue
+		}
+		var m Message
+		if err := json.Unmarshal(data, &m); err != nil {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// ThreadSummary aggregates unacked messages of one thread in a mailbox.
+// Participants are unique sender names (falling back to id) sorted ascending.
+func (s *Store) ThreadSummary(mailbox, thread string) (ThreadSummary, error) {
+	sum := ThreadSummary{Mailbox: mailbox, Thread: thread, Participants: []string{}}
+	if !ValidMailbox(mailbox) {
+		return sum, errors.New("invalid mailbox")
+	}
+	all, err := s.scanMailbox(mailbox)
+	if err != nil {
+		return sum, err
+	}
+	seen := map[string]bool{}
+	var latest Message
+	for _, m := range all {
+		if m.Thread != thread {
+			continue
+		}
+		sum.Count++
+		p := m.FromName
+		if p == "" {
+			p = m.From
+		}
+		if p != "" && !seen[p] {
+			seen[p] = true
+			sum.Participants = append(sum.Participants, p)
+		}
+		if sum.FirstAt.IsZero() || m.ReceivedAt.Before(sum.FirstAt) {
+			sum.FirstAt = m.ReceivedAt
+		}
+		if sum.LastAt.IsZero() || m.ReceivedAt.After(sum.LastAt) ||
+			(m.ReceivedAt.Equal(sum.LastAt) && m.ID > latest.ID) {
+			sum.LastAt = m.ReceivedAt
+			latest = m
+		}
+	}
+	if sum.Count > 0 {
+		sum.LastText = latest.Text
+		sum.LastID = latest.ID
+	}
+	sort.Strings(sum.Participants)
+	return sum, nil
 }
 
 // Ack deletes the given message files from any mailbox and drops their leases.
@@ -276,6 +513,7 @@ func (s *Store) Ack(ids []string) (int, error) {
 			path := filepath.Join(s.root, d.Name(), id+".json")
 			if err := os.Remove(path); err == nil {
 				acked++
+				s.appendReceipt(d.Name(), id, "acked")
 			}
 		}
 	}
