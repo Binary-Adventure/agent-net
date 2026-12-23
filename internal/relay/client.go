@@ -38,6 +38,7 @@ func NewClient(cfg *config.NetworkConfig, nodeID string) (*Client, error) {
 	tr.Proxy = nil
 	tr.TLSClientConfig = PinnedTLSConfig(cfg.RelayID)
 	tr.TLSClientConfig.ClientSessionCache = tls.NewLRUClientSessionCache(16)
+	tr.ForceAttemptHTTP2 = true
 	tr.MaxIdleConnsPerHost = 8
 	return &Client{
 		baseURL: strings.TrimRight(cfg.RelayURL, "/"),

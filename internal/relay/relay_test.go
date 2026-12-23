@@ -2,6 +2,7 @@ package relay
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Binary-Adventure/agent-net/internal/config"
 )
 
 const (
@@ -440,6 +443,114 @@ func TestBlobUploadResumeDownloadQuotaCleanup(t *testing.T) {
 		t.Fatalf("GET expired blob status = %d, want 404", resp.StatusCode)
 	}
 }
+func TestGzipResponses(t *testing.T) {
+	srv := newTestServer(t, nil)
+	base := "https://" + srv.Addr()
+	raw := &http.Client{
+		Transport: &http.Transport{TLSClientConfig: PinnedTLSConfig(srv.ID()), DisableCompression: true},
+		Timeout:   10 * time.Second,
+	}
+
+	// JSON endpoint compressed when Accept-Encoding: gzip is sent.
+	req, _ := http.NewRequest(http.MethodGet, base+"/v1/relay/info", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := raw.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("info Content-Encoding = %q, want gzip", resp.Header.Get("Content-Encoding"))
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("gzip reader: %v", err)
+	}
+	var info map[string]any
+	if err := json.NewDecoder(zr).Decode(&info); err != nil {
+		t.Fatalf("decode gzip info: %v", err)
+	}
+	zr.Close()
+	if info["relay_id"] != srv.ID() {
+		t.Fatalf("info = %v", info)
+	}
+
+	// Normal Go client (auto gzip) can call info and poll.
+	c := newClient(t, srv, srv.ID())
+	if status, out := doReq(t, c, "GET", base+"/v1/relay/info", "", "", nil); status != 200 || out["relay_id"] != srv.ID() {
+		t.Fatalf("auto gzip info = %d %v", status, out)
+	}
+	if status, _ := doReq(t, c, "POST", base+"/v1/relay/join", "test-token", "", map[string]string{"id": nodeA, "name": "alpha"}); status != 200 {
+		t.Fatalf("join status = %d", status)
+	}
+	if status, out := doReq(t, c, "GET", base+"/v1/relay/poll?node="+nodeA+"&wait=0", "test-token", "", nil); status != 200 || out["messages"] == nil {
+		t.Fatalf("auto gzip poll = %d %v", status, out)
+	}
+
+	// Blob endpoints are not compressed.
+	tid := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"
+	content := []byte("plain blob bytes")
+	putReq, _ := http.NewRequest(http.MethodPut, base+"/v1/relay/blob/"+tid, bytes.NewReader(content))
+	putReq.Header.Set("Authorization", "Bearer test-token")
+	putReq.Header.Set("X-Offset", "0")
+	putReq.Header.Set("Accept-Encoding", "gzip")
+	putResp, err := raw.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putResp.Body.Close()
+	if putResp.StatusCode != 200 || putResp.Header.Get("Content-Encoding") == "gzip" {
+		t.Fatalf("blob PUT status=%d Content-Encoding=%q", putResp.StatusCode, putResp.Header.Get("Content-Encoding"))
+	}
+	getReq, _ := http.NewRequest(http.MethodGet, base+"/v1/relay/blob/"+tid, nil)
+	getReq.Header.Set("Authorization", "Bearer test-token")
+	getReq.Header.Set("Accept-Encoding", "gzip")
+	getResp, err := raw.Do(getReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(getResp.Body)
+	getResp.Body.Close()
+	if getResp.StatusCode != 200 || getResp.Header.Get("Content-Encoding") == "gzip" || !bytes.Equal(got, content) {
+		t.Fatalf("blob GET status=%d Content-Encoding=%q body=%q", getResp.StatusCode, getResp.Header.Get("Content-Encoding"), got)
+	}
+}
+
+func TestRelayHTTP2(t *testing.T) {
+	srv := newTestServer(t, nil)
+	base := "https://" + srv.Addr()
+	tr := &http.Transport{TLSClientConfig: PinnedTLSConfig(srv.ID()), ForceAttemptHTTP2: true}
+	c := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	resp, err := c.Get(base + "/v1/relay/info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.ProtoMajor != 2 {
+		t.Fatalf("proto = %s, want HTTP/2", resp.Proto)
+	}
+
+	// The relay client works over the negotiated HTTP/2 connection.
+	nc, err := NewClient(&config.NetworkConfig{RelayURL: base, RelayID: srv.ID(), NetworkToken: "test-token"}, nodeA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	info, err := nc.Info(ctx)
+	if err != nil || info.RelayID != srv.ID() {
+		t.Fatalf("Info = %+v, %v", info, err)
+	}
+	if _, err := nc.Join(ctx, "alpha"); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if _, _, err := nc.Poll(ctx, 0); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+}
+
 func TestPinnedTLSNeedsRelayID(t *testing.T) {
 	srv := newTestServer(t, nil)
 	tr := &http.Transport{TLSClientConfig: PinnedTLSConfig(nodeA)}

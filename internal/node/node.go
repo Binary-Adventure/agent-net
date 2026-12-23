@@ -26,6 +26,7 @@ import (
 	"github.com/Binary-Adventure/agent-net/internal/identity"
 	"github.com/Binary-Adventure/agent-net/internal/inbox"
 	"github.com/Binary-Adventure/agent-net/internal/localapi"
+	"github.com/Binary-Adventure/agent-net/internal/metrics"
 	"github.com/Binary-Adventure/agent-net/internal/relay"
 	"github.com/Binary-Adventure/agent-net/internal/sessions"
 	"github.com/Binary-Adventure/agent-net/internal/tools"
@@ -57,6 +58,7 @@ type Node struct {
 	tlsServer *tls.Config
 	apiAddr   string
 	addr      string
+	metrics   *metrics.Registry
 
 	netCfg     *config.NetworkConfig
 	netClient  *relay.Client
@@ -109,6 +111,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Node, error) {
 		ident:    ident,
 		handlers: map[string]Handler{},
 		closed:   make(chan struct{}),
+		metrics:  metrics.New(),
 	}
 	if ident != nil {
 		n.id = ident.ID
@@ -288,8 +291,11 @@ func (n *Node) networkLoop(ctx context.Context) {
 			joined = true
 			n.log.Info("relay joined", "relay", n.netCfg.RelayURL, "nodes", len(nodes))
 		}
+		pollStart := time.Now()
 		msgs, nodes, err := n.netClient.Poll(ctx, pollWait)
+		n.metrics.Observe("relay.poll.duration_ms", time.Since(pollStart))
 		if err != nil {
+			n.metrics.Inc("relay.poll.errors")
 			if ctx.Err() != nil {
 				return
 			}
@@ -303,16 +309,25 @@ func (n *Node) networkLoop(ctx context.Context) {
 		if nodes != nil {
 			n.updateNetNodes(nodes)
 		}
+		if len(msgs) > 0 {
+			n.metrics.Add("relay.envelopes_received", int64(len(msgs)))
+		}
 		var ackIDs []string
 		for _, raw := range msgs {
+			envStart := time.Now()
 			ok, id := n.handleRelayEnvelope(ctx, raw)
+			n.metrics.Observe("relay.envelope.duration_ms", time.Since(envStart))
 			if ok && id != "" {
 				ackIDs = append(ackIDs, id)
 			}
 		}
 		if len(ackIDs) > 0 {
 			actx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			if _, err := n.netClient.Ack(actx, ackIDs); err != nil {
+			ackStart := time.Now()
+			_, err := n.netClient.Ack(actx, ackIDs)
+			n.metrics.Observe("relay.ack.duration_ms", time.Since(ackStart))
+			if err != nil {
+				n.metrics.Inc("relay.ack.errors")
 				n.log.Warn("relay ack failed", "err", err)
 			}
 			cancel()
@@ -571,9 +586,13 @@ func (n *Node) handleAgentMsg(ctx context.Context, from string, body json.RawMes
 		Data:       m.Data,
 		ReceivedAt: time.Now().UTC(),
 	}
-	if err := n.inbox.Deliver(m.Mailbox, msg); err != nil {
+	deliverStart := time.Now()
+	err := n.inbox.Deliver(m.Mailbox, msg)
+	n.metrics.Observe("inbox.deliver.duration_ms", time.Since(deliverStart))
+	if err != nil {
 		return nil, envelope.NewError(envelope.CodeInternal, err.Error())
 	}
+	n.metrics.Inc("messages_received")
 	n.log.Info("agent.msg received", "id", msg.ID, "from", from, "kind", msg.Kind, "thread", msg.Thread, "mailbox", m.Mailbox, "session", m.Session, "text", msg.Text)
 	n.sessions.Notify(sessions.WakeInput{
 		Mailbox:   m.Mailbox,
@@ -999,10 +1018,28 @@ func (n *Node) SendMessage(ctx context.Context, to string, m tools.OutgoingMessa
 		Text:    m.Text,
 		Data:    m.Data,
 	}
-	if err := n.emit(ctx, id, to, "agent.msg", body); err != nil {
+	sendStart := time.Now()
+	err := n.emit(ctx, id, to, "agent.msg", body)
+	n.metrics.Observe("send.duration_ms", time.Since(sendStart))
+	if err != nil {
+		n.metrics.Inc("send.errors")
 		return "", "", err
 	}
+	n.metrics.Inc("messages_sent")
 	return id, thread, nil
+}
+
+// Metrics returns the node's counters and timing stats plus wake status.
+func (n *Node) Metrics() map[string]any {
+	s := n.metrics.Snapshot()
+	out := map[string]any{
+		"counters": s.Counters,
+		"timings":  s.Timings,
+	}
+	if n.sessions != nil {
+		out["wake"] = n.sessions.Status()
+	}
+	return out
 }
 
 // Emit sends an event envelope. It returns nil only when the peer answered 202.
@@ -1403,9 +1440,9 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 	n.logPeerPaths()
 	nodeSrv := &http.Server{Handler: n.nodeHandler(), ReadHeaderTimeout: 5 * time.Second}
-	apiSrv := &http.Server{Handler: localapi.HandlerWithStatus(apiLn.Addr().String(), token, tools.New(n).Call, func() map[string]any {
+	apiSrv := &http.Server{Handler: localapi.HandlerWithMetrics(apiLn.Addr().String(), token, tools.New(n).Call, func() map[string]any {
 		return map[string]any{"ok": true, "name": n.cfg.Name, "version": envelope.Version}
-	}), ReadHeaderTimeout: 5 * time.Second}
+	}, n.Metrics), ReadHeaderTimeout: 5 * time.Second}
 
 	n.mu.Lock()
 	n.token = token

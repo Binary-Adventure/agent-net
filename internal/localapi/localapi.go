@@ -29,6 +29,12 @@ func Handler(hostAddr, token string, call CallFunc) http.Handler {
 // HandlerWithStatus also serves GET /local/v1/health. When health is nil the
 // endpoint returns {"ok":true}.
 func HandlerWithStatus(hostAddr, token string, call CallFunc, health func() map[string]any) http.Handler {
+	return HandlerWithMetrics(hostAddr, token, call, health, nil)
+}
+
+// HandlerWithMetrics also serves GET /local/v1/metrics. When metrics is nil
+// the endpoint returns {}.
+func HandlerWithMetrics(hostAddr, token string, call CallFunc, health func() map[string]any, metrics func() map[string]any) http.Handler {
 	mux := http.NewServeMux()
 	authorize := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Host != hostAddr {
@@ -49,6 +55,18 @@ func HandlerWithStatus(hostAddr, token string, call CallFunc, health func() map[
 		payload := map[string]any{"ok": true}
 		if health != nil {
 			payload = health()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(payload)
+	})
+	mux.HandleFunc("GET /local/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if !authorize(w, r) {
+			return
+		}
+		payload := map[string]any{}
+		if metrics != nil {
+			payload = metrics()
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)

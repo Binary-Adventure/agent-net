@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
@@ -515,7 +516,7 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	s.ln = tls.NewListener(ln, s.tlsConf)
+	s.ln = ln
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/relay/info", s.handleInfo)
 	mux.HandleFunc("POST /v1/relay/join", s.handleJoin)
@@ -526,9 +527,9 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("PUT /v1/relay/blob/{tid}", s.handleBlobPut)
 	mux.HandleFunc("GET /v1/relay/blob/{tid}", s.handleBlobGet)
 	mux.HandleFunc("DELETE /v1/relay/blob/{tid}", s.handleBlobDelete)
-	s.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	s.srv = &http.Server{Handler: gzipJSON(mux), ReadHeaderTimeout: 5 * time.Second, TLSConfig: s.tlsConf}
 	go func() {
-		if err := s.srv.Serve(s.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := s.srv.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			s.log.Error("relay server stopped", "err", err)
 		}
 	}()
@@ -576,6 +577,31 @@ func (s *Server) Close() {
 func (s *Server) authed(r *http.Request) bool {
 	got := r.Header.Get("Authorization")
 	return subtle.ConstantTimeCompare([]byte(got), []byte("Bearer "+s.cfg.NetworkToken)) == 1
+}
+
+// gzipJSON compresses relay JSON responses when the client accepts gzip.
+// Blob endpoints stream raw bytes and are passed through untouched.
+func gzipJSON(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/v1/relay/blob/") || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		gz := gzip.NewWriter(w)
+		next.ServeHTTP(&gzipResponseWriter{ResponseWriter: w, w: gz}, r)
+		_ = gz.Close()
+	})
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	w io.Writer
+}
+
+func (g *gzipResponseWriter) Write(b []byte) (int, error) {
+	return g.w.Write(b)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
