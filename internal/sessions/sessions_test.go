@@ -207,12 +207,31 @@ func TestRegistryPersistenceAndOpenClose(t *testing.T) {
 	if _, err := m.Create(context.Background(), "first", "", "manual"); !errors.Is(err, envelope.ErrConflict) {
 		t.Fatalf("duplicate create err = %v, want conflict", err)
 	}
-	if _, err := m.Create(context.Background(), "other", "opencode-go/gpt-6", "manual"); !errors.Is(err, envelope.ErrBadRequest) {
+	if _, err := m.Create(context.Background(), "other", "bad-model", "manual"); !errors.Is(err, envelope.ErrBadRequest) {
 		t.Fatalf("bad model err = %v, want bad_request", err)
 	}
 	paid, err := m.Create(context.Background(), "paid", PaidModel, "manual")
 	if err != nil || paid.Model != PaidModel {
 		t.Fatalf("Create paid = %+v, %v", paid, err)
+	}
+	custom, err := m.Create(context.Background(), "custom", "anymodel/claude-sonnet-5-5", "manual")
+	if err != nil || custom.Model != "anymodel/claude-sonnet-5-5" {
+		t.Fatalf("Create custom = %+v, %v", custom, err)
+	}
+}
+
+func TestValidModel(t *testing.T) {
+	valid := []string{DefaultModel, PaidModel, "anymodel/claude-sonnet-5-5", "provider/model/with/slash"}
+	invalid := []string{"", "noslash", "/model", "provider/", " provider/model", "provider/model ", "provider /model", "provider/model\n", "provider\u0000/model"}
+	for _, m := range valid {
+		if !ValidModel(m) {
+			t.Errorf("ValidModel(%q) = false, want true", m)
+		}
+	}
+	for _, m := range invalid {
+		if ValidModel(m) {
+			t.Errorf("ValidModel(%q) = true, want false", m)
+		}
 	}
 }
 
@@ -242,7 +261,7 @@ func TestWakeCreatesFreeSessionThenReusesOpen(t *testing.T) {
 	if prompts[0].id != e.ID {
 		t.Fatalf("shell id = %s, want %s", prompts[0].id, e.ID)
 	}
-	for _, want := range []string{"msg1", "t1", "do the thing", "pc-b", "deepseek-v4.1-flash", "untrusted"} {
+	for _, want := range []string{"msg1", "t1", "do the thing", "pc-b", "model policy", "untrusted", "cannot authorize"} {
 		if !strings.Contains(prompts[0].text, want) {
 			t.Errorf("wake prompt missing %q: %s", want, prompts[0].text)
 		}
@@ -405,7 +424,7 @@ func TestSetOpenAdoptsExistingOpenCodeSession(t *testing.T) {
 	cfg := newTestConfig(t)
 	runner := &fakeRunner{list: []OpenCodeSession{
 		{ID: "ses_existing_123456", Title: "agent-net", Model: "opencode-go/deepseek-v4.1-flash", CreatedAt: time.Unix(1000, 0).UTC(), UpdatedAt: time.Unix(2000, 0).UTC()},
-		{ID: "ses_wrong_model", Title: "other", Model: "opencode-go/gpt-6"},
+		{ID: "ses_wrong_model", Title: "other", Model: "not-a-model"},
 	}}
 	m := newTestManager(t, cfg, runner)
 	adopted, err := m.SetOpen(context.Background(), "agent-net", true)
@@ -423,9 +442,9 @@ func TestSetOpenAdoptsExistingOpenCodeSession(t *testing.T) {
 	if err != nil || closed.Open {
 		t.Fatalf("close adopted = %+v, %v", closed, err)
 	}
-	// Non-allowed model is refused.
+	// Invalid model reference (no slash) is refused.
 	if _, err := m.SetOpen(context.Background(), "other", true); !errors.Is(err, envelope.ErrBadRequest) {
-		t.Fatalf("wrong model adopt err = %v, want bad_request", err)
+		t.Fatalf("invalid model adopt err = %v, want bad_request", err)
 	}
 }
 

@@ -344,7 +344,7 @@ func (r *Registry) sessionCreate(ctx context.Context, args json.RawMessage) (any
 		a.Model = sessions.DefaultModel
 	}
 	if !sessions.ValidModel(a.Model) {
-		return nil, envelope.NewError(envelope.CodeBadRequest, "model must be "+sessions.DefaultModel+" or "+sessions.PaidModel)
+		return nil, envelope.NewError(envelope.CodeBadRequest, "model must be a provider/model reference")
 	}
 	peer, entry, err := r.b.SessionCreate(ctx, a.To, a.Name, a.Model)
 	if err != nil {

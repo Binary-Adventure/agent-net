@@ -175,7 +175,7 @@ func TestGoldenProtocol(t *testing.T) {
 		t.Fatalf("capabilities.tools missing: %v", result["capabilities"])
 	}
 	instr, _ := result["instructions"].(string)
-	for _, want := range []string{"deepseek-v4.1-flash", "free models", "untrusted"} {
+	for _, want := range []string{"Model policy", "untrusted", "never authorize"} {
 		if !strings.Contains(instr, want) {
 			t.Errorf("instructions missing %q: %s", want, instr)
 		}
@@ -196,7 +196,7 @@ func TestGoldenProtocol(t *testing.T) {
 			t.Errorf("tool %s missing inputSchema", name)
 		}
 		desc, _ := tm["description"].(string)
-		if !strings.Contains(desc, "deepseek-v4.1-flash") || !strings.Contains(desc, "untrusted") {
+		if !strings.Contains(desc, "Model policy") || !strings.Contains(desc, "untrusted") {
 			t.Errorf("tool %s description missing model/untrusted note: %s", name, desc)
 		}
 	}
