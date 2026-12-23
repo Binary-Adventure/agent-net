@@ -515,6 +515,8 @@ func cmdRun(args []string) int {
 		return 1
 	}
 	logger.Info("agentnet running", "name", cfg.Name, "listen", n.Addr(), "local_api", n.LocalAPIAddr())
+	checker := &update.Checker{Logger: logger, CurrentVersion: envelope.Version}
+	go checker.Run(ctx)
 	<-ctx.Done()
 	n.Close()
 	return 0

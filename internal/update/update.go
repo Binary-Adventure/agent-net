@@ -463,6 +463,38 @@ func restartDaemon() (bool, error) {
 	return true, nil
 }
 
+// Check looks up the latest GitHub release and reports whether an update is
+// available without downloading anything.
+func Check(ctx context.Context, opts Options) (Result, error) {
+	repo := opts.Repo
+	if repo == "" {
+		repo = DefaultRepo
+	}
+	apiBase := opts.APIBaseURL
+	if apiBase == "" {
+		apiBase = DefaultAPIBase
+	}
+	client := opts.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
+	rel, err := fetchRelease(ctx, client, apiBase, repo, "")
+	if err != nil {
+		return Result{}, err
+	}
+	available := opts.Force || newer(opts.CurrentVersion, rel.TagName)
+	msg := "already up to date"
+	if available {
+		msg = "update available"
+	}
+	return Result{
+		Current:         opts.CurrentVersion,
+		Latest:          rel.TagName,
+		UpdateAvailable: available,
+		Message:         msg,
+	}, nil
+}
+
 // Update checks GitHub Releases and optionally replaces an installed binary.
 func Update(ctx context.Context, opts Options) (Result, error) {
 	repo := opts.Repo
