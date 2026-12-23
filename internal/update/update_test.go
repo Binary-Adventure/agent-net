@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -149,6 +150,13 @@ func TestUpdateWindowsZipAndVerify(t *testing.T) {
 	if got, _ := os.ReadFile(filepath.Join(dir, "agentnet-autoupdate.ps1")); string(got) != "old-ps1" {
 		t.Fatalf("unrelated file modified: %q", got)
 	}
+	backups, _ := filepath.Glob(filepath.Join(dir, "agentnet.exe.old-*"))
+	if len(backups) != 1 {
+		t.Fatalf("backups after update = %v, want 1", backups)
+	}
+	if got, _ := os.ReadFile(backups[0]); string(got) != "old-exe" {
+		t.Fatalf("backup content = %q", got)
+	}
 	// Up to date check makes no change.
 	res, err = Update(context.Background(), Options{
 		CurrentVersion: "v0.6.0",
@@ -232,6 +240,66 @@ func TestUpdateLinuxTarGz(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(dir, "agentnet")); string(got) != "linux-exe" {
 		t.Fatalf("agentnet = %q", got)
+	}
+}
+
+func TestCheckBetaChannelSkipsDrafts(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/"+DefaultRepo+"/releases", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode([]Release{
+			{TagName: "v0.7.0-beta.2", Draft: true},
+			{TagName: "v0.7.0-beta.1"},
+			{TagName: "v0.6.0"},
+		})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	res, err := Check(context.Background(), Options{
+		CurrentVersion: "v0.6.0",
+		Channel:        "beta",
+		APIBaseURL:     srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Check beta: %v", err)
+	}
+	if res.Latest != "v0.7.0-beta.1" || !res.UpdateAvailable || res.Channel != "beta" {
+		t.Fatalf("beta result = %+v", res)
+	}
+}
+
+func TestRollbackRestoresNewestBackup(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, exeName(runtime.GOOS))
+	older := target + ".old-20200101-000000"
+	newer := target + ".old-20200102-000000"
+	for path, body := range map[string]string{target: "current", older: "older", newer: "newer"} {
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name, err := Rollback(dir)
+	if err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if name != filepath.Base(newer) {
+		t.Fatalf("Rollback name = %q, want %q", name, filepath.Base(newer))
+	}
+	if got, _ := os.ReadFile(target); string(got) != "newer" {
+		t.Fatalf("target after rollback = %q", got)
+	}
+	if got, _ := os.ReadFile(older); string(got) != "older" {
+		t.Fatalf("older backup changed: %q", got)
+	}
+	moved, _ := filepath.Glob(target + ".rollback-*")
+	if len(moved) != 1 {
+		t.Fatalf("rollback files = %v, want 1", moved)
+	}
+	if got, _ := os.ReadFile(moved[0]); string(got) != "current" {
+		t.Fatalf("moved current = %q", got)
+	}
+	if _, err := Rollback(t.TempDir()); err == nil || !strings.Contains(err.Error(), "no previous version backup found") {
+		t.Fatalf("Rollback with no backups err = %v", err)
 	}
 }
 

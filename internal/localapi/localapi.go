@@ -23,15 +23,39 @@ type CallFunc func(ctx context.Context, tool string, args json.RawMessage) (any,
 // hostAddr is the exact host:port the listener is bound to; requests with any
 // other Host header are rejected (DNS rebinding guard).
 func Handler(hostAddr, token string, call CallFunc) http.Handler {
+	return HandlerWithStatus(hostAddr, token, call, nil)
+}
+
+// HandlerWithStatus also serves GET /local/v1/health. When health is nil the
+// endpoint returns {"ok":true}.
+func HandlerWithStatus(hostAddr, token string, call CallFunc, health func() map[string]any) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /local/v1/call/{tool}", func(w http.ResponseWriter, r *http.Request) {
+	authorize := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.Host != hostAddr {
 			writeErr(w, http.StatusForbidden, envelope.NewError(envelope.CodeUnauthorized, "bad host"))
-			return
+			return false
 		}
 		got := r.Header.Get("Authorization")
 		if subtle.ConstantTimeCompare([]byte(got), []byte("Bearer "+token)) != 1 {
 			writeErr(w, http.StatusForbidden, envelope.NewError(envelope.CodeUnauthorized, "missing or bad token"))
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("GET /local/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		if !authorize(w, r) {
+			return
+		}
+		payload := map[string]any{"ok": true}
+		if health != nil {
+			payload = health()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(payload)
+	})
+	mux.HandleFunc("POST /local/v1/call/{tool}", func(w http.ResponseWriter, r *http.Request) {
+		if !authorize(w, r) {
 			return
 		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, envelope.MaxSize))
@@ -57,14 +81,9 @@ func Handler(hostAddr, token string, call CallFunc) http.Handler {
 			writeErr(w, status, e)
 			return
 		}
-		out, err := json.Marshal(res)
-		if err != nil {
-			writeErr(w, http.StatusInternalServerError, envelope.NewError(envelope.CodeInternal, err.Error()))
-			return
-		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(out)
+		_ = json.NewEncoder(w).Encode(res)
 	})
 	return mux
 }

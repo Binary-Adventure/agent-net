@@ -1359,7 +1359,9 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 	n.logPeerPaths()
 	nodeSrv := &http.Server{Handler: n.nodeHandler(), ReadHeaderTimeout: 5 * time.Second}
-	apiSrv := &http.Server{Handler: localapi.Handler(apiLn.Addr().String(), token, tools.New(n).Call), ReadHeaderTimeout: 5 * time.Second}
+	apiSrv := &http.Server{Handler: localapi.HandlerWithStatus(apiLn.Addr().String(), token, tools.New(n).Call, func() map[string]any {
+		return map[string]any{"ok": true, "name": n.cfg.Name, "version": envelope.Version}
+	}), ReadHeaderTimeout: 5 * time.Second}
 
 	n.mu.Lock()
 	n.token = token

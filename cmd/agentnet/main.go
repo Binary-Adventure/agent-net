@@ -53,6 +53,8 @@ func main() {
 		code = cmdJoin(os.Args[2:])
 	case "update":
 		code = cmdUpdate(os.Args[2:])
+	case "doctor":
+		code = cmdDoctor(os.Args[2:])
 	case "send":
 		code = cmdSend(os.Args[2:])
 	case "wait":
@@ -65,7 +67,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|relay|join|update|send|wait> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: agentnet <version|init|info|trust|run|mcp|relay|join|update|doctor|send|wait> [flags]")
 }
 
 func cmdUpdate(args []string) int {
@@ -77,6 +79,9 @@ func cmdUpdate(args []string) int {
 	restart := fs.Bool("restart", true, "restart the agentnet daemon task after update")
 	noRestart := fs.Bool("no-restart", false, "do not restart the daemon")
 	dir := fs.String("dir", "", "install directory (default: directory of this executable)")
+	channel := fs.String("channel", "", "release channel: stable or beta")
+	rollback := fs.Bool("rollback", false, "restore the newest previous version backup")
+	pubkey := fs.String("pubkey", os.Getenv("AGENTNET_UPDATE_PUBKEY"), "Ed25519 public key (base64 or hex) to verify SHA256SUMS.sig")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -92,16 +97,34 @@ func cmdUpdate(args []string) int {
 		}
 		installDir = filepath.Dir(exe)
 	}
+	if *rollback {
+		name, err := update.Rollback(installDir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "update:", err)
+			return 1
+		}
+		fmt.Printf("rolled back to %s\n", name)
+		if *restart && !*noRestart {
+			if restarted, err := update.RestartDaemon(); err != nil {
+				fmt.Fprintln(os.Stderr, "update: restart failed:", err)
+			} else if restarted {
+				fmt.Println("daemon restarted")
+			}
+		}
+		return 0
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	res, err := update.Update(ctx, update.Options{
 		Repo:           *repo,
 		CurrentVersion: envelope.Version,
 		Version:        *version,
+		Channel:        *channel,
 		InstallDir:     installDir,
 		CheckOnly:      *check,
 		Force:          *force,
 		Restart:        *restart && !*noRestart,
+		PublicKey:      *pubkey,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "update:", err)
@@ -498,6 +521,7 @@ func cmdTrust(args []string) int {
 func cmdRun(args []string) int {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	cfgPath := fs.String("c", "", "config file")
+	logFormat := fs.String("log-format", "text", "log format: text or json")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -505,12 +529,22 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, "run: -c config.json required")
 		return 2
 	}
+	var handler slog.Handler
+	switch *logFormat {
+	case "text", "":
+		handler = slog.NewTextHandler(os.Stderr, nil)
+	case "json":
+		handler = slog.NewJSONHandler(os.Stderr, nil)
+	default:
+		fmt.Fprintln(os.Stderr, "run: -log-format must be text or json")
+		return 2
+	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "config:", err)
 		return 1
 	}
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	logger := slog.New(handler)
 	n, err := node.New(cfg, logger)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "node:", err)
@@ -524,6 +558,12 @@ func cmdRun(args []string) int {
 	}
 	logger.Info("agentnet running", "name", cfg.Name, "listen", n.Addr(), "local_api", n.LocalAPIAddr())
 	checker := &update.Checker{Logger: logger, CurrentVersion: envelope.Version, StatusPath: update.StatusPath(cfg.DataDir)}
+	if cfg.Update != nil {
+		if cfg.Update.CheckIntervalHours > 0 {
+			checker.Interval = time.Duration(cfg.Update.CheckIntervalHours) * time.Hour
+		}
+		checker.Channel = cfg.Update.Channel
+	}
 	go checker.Run(ctx)
 	<-ctx.Done()
 	n.Close()

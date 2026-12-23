@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -25,6 +28,12 @@ type NetworkConfig struct {
 	PollWaitS    int    `json:"poll_wait_s,omitempty"`
 }
 
+type UpdateConfig struct {
+	CheckIntervalHours int    `json:"check_interval_hours,omitempty"`
+	Channel            string `json:"channel,omitempty"`
+	PublicKey          string `json:"public_key,omitempty"`
+}
+
 type Config struct {
 	Name            string         `json:"name"`
 	Listen          string         `json:"listen"`
@@ -37,6 +46,7 @@ type Config struct {
 	WorkspaceDir    string         `json:"workspace_dir,omitempty"`
 	SessionsFile    string         `json:"sessions_file,omitempty"`
 	Network         *NetworkConfig `json:"network,omitempty"`
+	Update          *UpdateConfig  `json:"update,omitempty"`
 	WaitMaxS        int            `json:"wait_max_s,omitempty"`
 	Peers           []Peer         `json:"peers"`
 }
@@ -131,6 +141,17 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: network.poll_wait_s must be between 0 and 25")
 		}
 	}
+	if c.Update != nil {
+		if ch := c.Update.Channel; ch != "" && ch != "stable" && ch != "beta" {
+			return fmt.Errorf("config: update.channel must be stable or beta, got %q", ch)
+		}
+		if c.Update.CheckIntervalHours < 0 || c.Update.CheckIntervalHours > 168 {
+			return fmt.Errorf("config: update.check_interval_hours must be between 0 and 168")
+		}
+		if c.Update.PublicKey != "" && !validUpdatePublicKey(c.Update.PublicKey) {
+			return fmt.Errorf("config: update.public_key must be a base64 or hex-encoded 32-byte Ed25519 key")
+		}
+	}
 	for _, r := range c.ShareRoots {
 		if r == "" {
 			return fmt.Errorf("config: share_roots must not contain an empty path")
@@ -153,6 +174,19 @@ func (c *Config) Validate() error {
 		}
 	}
 	return nil
+}
+
+func validUpdatePublicKey(s string) bool {
+	s = strings.TrimSpace(s)
+	if b, err := base64.StdEncoding.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+		return true
+	}
+	if len(s) == 2*ed25519.PublicKeySize {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+			return true
+		}
+	}
+	return false
 }
 
 func requireLoopback(field, addr string) error {

@@ -23,6 +23,7 @@ type Checker struct {
 	Interval       time.Duration
 	InitialDelay   time.Duration
 	StatusPath     string
+	Channel        string
 }
 
 // Run checks for updates until ctx is canceled. Errors are logged at debug
@@ -51,6 +52,7 @@ func (c *Checker) Run(ctx context.Context) {
 		res, err := Check(checkCtx, Options{
 			Repo:           repo,
 			CurrentVersion: c.CurrentVersion,
+			Channel:        c.Channel,
 			APIBaseURL:     c.APIBaseURL,
 			HTTPClient:     c.HTTPClient,
 		})

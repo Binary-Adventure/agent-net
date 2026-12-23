@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -36,12 +37,14 @@ type Asset struct {
 type Release struct {
 	TagName string  `json:"tag_name"`
 	Assets  []Asset `json:"assets"`
+	Draft   bool    `json:"draft"`
 }
 
 type Options struct {
 	Repo           string
 	CurrentVersion string
 	Version        string // optional target tag; empty = latest release
+	Channel        string // "stable" (default) or "beta"
 	GOOS           string
 	GOARCH         string
 	InstallDir     string
@@ -50,11 +53,13 @@ type Options struct {
 	Restart        bool
 	APIBaseURL     string
 	HTTPClient     *http.Client
+	PublicKey      string // optional base64/hex Ed25519 key for SHA256SUMS.sig
 }
 
 type Result struct {
 	Current         string `json:"current"`
 	Latest          string `json:"latest"`
+	Channel         string `json:"channel,omitempty"`
 	UpdateAvailable bool   `json:"update_available"`
 	Updated         bool   `json:"updated"`
 	InstallDir      string `json:"install_dir,omitempty"`
@@ -129,15 +134,14 @@ func newer(current, latest string) bool {
 	return false
 }
 
-func fetchRelease(ctx context.Context, client *http.Client, apiBase, repo, version string) (*Release, error) {
-	base := strings.TrimRight(apiBase, "/")
-	if base == "" {
-		base = DefaultAPIBase
+func normalizeChannel(ch string) string {
+	if ch == "" {
+		return "stable"
 	}
-	endpoint := base + "/repos/" + repo + "/releases/latest"
-	if version != "" {
-		endpoint = base + "/repos/" + repo + "/releases/tags/" + url.PathEscape(version)
-	}
+	return ch
+}
+
+func githubGet(ctx context.Context, client *http.Client, endpoint string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -159,6 +163,38 @@ func fetchRelease(ctx context.Context, client *http.Client, apiBase, repo, versi
 			msg = msg[:300]
 		}
 		return nil, fmt.Errorf("release lookup HTTP %d: %s", resp.StatusCode, msg)
+	}
+	return data, nil
+}
+
+func fetchRelease(ctx context.Context, client *http.Client, apiBase, repo, version, channel string) (*Release, error) {
+	base := strings.TrimRight(apiBase, "/")
+	if base == "" {
+		base = DefaultAPIBase
+	}
+	if version == "" && channel == "beta" {
+		data, err := githubGet(ctx, client, base+"/repos/"+repo+"/releases?per_page=20")
+		if err != nil {
+			return nil, err
+		}
+		var list []Release
+		if err := json.Unmarshal(data, &list); err != nil {
+			return nil, fmt.Errorf("parse releases JSON: %w", err)
+		}
+		for i := range list {
+			if !list[i].Draft && list[i].TagName != "" {
+				return &list[i], nil
+			}
+		}
+		return nil, errors.New("no non-draft releases found")
+	}
+	endpoint := base + "/repos/" + repo + "/releases/latest"
+	if version != "" {
+		endpoint = base + "/repos/" + repo + "/releases/tags/" + url.PathEscape(version)
+	}
+	data, err := githubGet(ctx, client, endpoint)
+	if err != nil {
+		return nil, err
 	}
 	var rel Release
 	if err := json.Unmarshal(data, &rel); err != nil {
@@ -414,6 +450,12 @@ func replaceInstalledFiles(extractDir, installDir, exeName string) error {
 			if _, statErr := os.Stat(target); statErr == nil {
 				stamp := time.Now().UTC().Format("20060102-150405")
 				oldPath = target + ".old-" + stamp
+				for i := 1; ; i++ {
+					if _, err := os.Stat(oldPath); os.IsNotExist(err) {
+						break
+					}
+					oldPath = target + ".old-" + stamp + "-" + strconv.Itoa(i)
+				}
 				if err := os.Rename(target, oldPath); err != nil {
 					os.Remove(tmpName)
 					return fmt.Errorf("replace running %s: %w", exeName, err)
@@ -427,7 +469,8 @@ func replaceInstalledFiles(extractDir, installDir, exeName string) error {
 				return err
 			}
 			if matches, _ := filepath.Glob(target + ".old-*"); len(matches) > 0 {
-				for _, old := range matches {
+				sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+				for _, old := range matches[1:] {
 					_ = os.Remove(old) // may stay locked by a running MCP proxy
 				}
 			}
@@ -463,6 +506,39 @@ func restartDaemon() (bool, error) {
 	return true, nil
 }
 
+// RestartDaemon restarts the running Windows agentnet task, if present.
+func RestartDaemon() (bool, error) {
+	return restartDaemon()
+}
+
+// Rollback restores the newest *.old-* backup of the installed executable and
+// moves the current executable aside. It returns the restored backup name.
+func Rollback(installDir string) (string, error) {
+	name := exeName(runtime.GOOS)
+	target := filepath.Join(installDir, name)
+	matches, err := filepath.Glob(target + ".old-*")
+	if err != nil {
+		return "", err
+	}
+	if len(matches) == 0 {
+		return "", errors.New("no previous version backup found")
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+	newest := matches[0]
+	if _, err := os.Stat(target); err == nil {
+		stamp := time.Now().UTC().Format("20060102-150405")
+		if err := os.Rename(target, target+".rollback-"+stamp); err != nil {
+			return "", fmt.Errorf("move current %s aside: %w", name, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if err := os.Rename(newest, target); err != nil {
+		return "", fmt.Errorf("restore %s: %w", filepath.Base(newest), err)
+	}
+	return filepath.Base(newest), nil
+}
+
 // Check looks up the latest GitHub release and reports whether an update is
 // available without downloading anything.
 func Check(ctx context.Context, opts Options) (Result, error) {
@@ -478,7 +554,8 @@ func Check(ctx context.Context, opts Options) (Result, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	rel, err := fetchRelease(ctx, client, apiBase, repo, "")
+	channel := normalizeChannel(opts.Channel)
+	rel, err := fetchRelease(ctx, client, apiBase, repo, "", channel)
 	if err != nil {
 		return Result{}, err
 	}
@@ -490,6 +567,7 @@ func Check(ctx context.Context, opts Options) (Result, error) {
 	return Result{
 		Current:         opts.CurrentVersion,
 		Latest:          rel.TagName,
+		Channel:         channel,
 		UpdateAvailable: available,
 		Message:         msg,
 	}, nil
@@ -512,12 +590,13 @@ func Update(ctx context.Context, opts Options) (Result, error) {
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{Timeout: 10 * time.Minute}
 	}
-	rel, err := fetchRelease(ctx, opts.HTTPClient, opts.APIBaseURL, repo, opts.Version)
+	channel := normalizeChannel(opts.Channel)
+	rel, err := fetchRelease(ctx, opts.HTTPClient, opts.APIBaseURL, repo, opts.Version, channel)
 	if err != nil {
 		return Result{}, err
 	}
 	latest := rel.TagName
-	res := Result{Current: opts.CurrentVersion, Latest: latest}
+	res := Result{Current: opts.CurrentVersion, Latest: latest, Channel: channel}
 	available := opts.Force || newer(opts.CurrentVersion, latest)
 	res.UpdateAvailable = available
 	if !available {
@@ -544,6 +623,27 @@ func Update(ctx context.Context, opts Options) (Result, error) {
 	sumsPath := filepath.Join(tmpDir, "SHA256SUMS")
 	if err := download(ctx, opts.HTTPClient, assetURL(rel, "SHA256SUMS", repo), sumsPath); err != nil {
 		return res, err
+	}
+	if opts.PublicKey != "" {
+		pub, err := ParsePublicKey(opts.PublicKey)
+		if err != nil {
+			return res, err
+		}
+		sigPath := filepath.Join(tmpDir, "SHA256SUMS.sig")
+		if err := download(ctx, opts.HTTPClient, assetURL(rel, "SHA256SUMS.sig", repo), sigPath); err != nil {
+			return res, fmt.Errorf("download SHA256SUMS.sig: %w", err)
+		}
+		sumsData, err := os.ReadFile(sumsPath)
+		if err != nil {
+			return res, err
+		}
+		sigData, err := os.ReadFile(sigPath)
+		if err != nil {
+			return res, err
+		}
+		if err := VerifySums(pub, sumsData, sigData); err != nil {
+			return res, err
+		}
 	}
 	if err := download(ctx, opts.HTTPClient, assetURL(rel, asset, repo), archivePath); err != nil {
 		return res, err

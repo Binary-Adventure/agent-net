@@ -1,6 +1,9 @@
 package config
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -69,6 +72,54 @@ func TestValidate(t *testing.T) {
 				t.Fatalf("Validate() = nil, want error")
 			}
 		})
+	}
+}
+
+func TestValidateUpdate(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(pub)
+	hexKey := hex.EncodeToString(pub)
+	base := func() *Config {
+		return &Config{
+			Name:     "a",
+			Listen:   "127.0.0.1:0",
+			LocalAPI: "127.0.0.1:0",
+			DataDir:  t.TempDir(),
+			WaitMaxS: 120,
+			Peers:    []Peer{},
+		}
+	}
+	valid := []UpdateConfig{
+		{},
+		{Channel: "stable", CheckIntervalHours: 1, PublicKey: b64},
+		{Channel: "beta", CheckIntervalHours: 168, PublicKey: "  " + hexKey + " "},
+	}
+	for i, u := range valid {
+		c := base()
+		u := u
+		c.Update = &u
+		if err := c.Validate(); err != nil {
+			t.Errorf("valid update config %d rejected: %v", i, err)
+		}
+	}
+	invalid := []UpdateConfig{
+		{Channel: "nightly"},
+		{CheckIntervalHours: -1},
+		{CheckIntervalHours: 169},
+		{PublicKey: "not-a-key"},
+		{PublicKey: base64.StdEncoding.EncodeToString([]byte("short"))},
+		{PublicKey: hexKey[:62]},
+	}
+	for i, u := range invalid {
+		c := base()
+		u := u
+		c.Update = &u
+		if err := c.Validate(); err == nil {
+			t.Errorf("invalid update config %d accepted: %+v", i, u)
+		}
 	}
 }
 
