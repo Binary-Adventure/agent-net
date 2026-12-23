@@ -79,11 +79,35 @@ func cmdUpdate(args []string) int {
 	restart := fs.Bool("restart", true, "restart the agentnet daemon task after update")
 	noRestart := fs.Bool("no-restart", false, "do not restart the daemon")
 	dir := fs.String("dir", "", "install directory (default: directory of this executable)")
+	cfgPath := fs.String("c", "", "config file for update.channel/update.public_key defaults")
 	channel := fs.String("channel", "", "release channel: stable or beta")
 	rollback := fs.Bool("rollback", false, "restore the newest previous version backup")
 	pubkey := fs.String("pubkey", os.Getenv("AGENTNET_UPDATE_PUBKEY"), "Ed25519 public key (base64 or hex) to verify SHA256SUMS.sig")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	channelVal, pubkeyVal := *channel, *pubkey
+	if channelVal == "" || pubkeyVal == "" {
+		path := *cfgPath
+		if path == "" {
+			if runtime.GOOS == "windows" {
+				if lad := os.Getenv("LOCALAPPDATA"); lad != "" {
+					path = filepath.Join(lad, "agentnet", "config.json")
+				}
+			} else if home, err := os.UserHomeDir(); err == nil {
+				path = filepath.Join(home, ".config", "agentnet", "config.json")
+			}
+		}
+		if path != "" {
+			if cfg, err := config.Load(path); err == nil && cfg.Update != nil {
+				if channelVal == "" {
+					channelVal = cfg.Update.Channel
+				}
+				if pubkeyVal == "" {
+					pubkeyVal = cfg.Update.PublicKey
+				}
+			}
+		}
 	}
 	installDir := *dir
 	if installDir == "" {
@@ -119,12 +143,12 @@ func cmdUpdate(args []string) int {
 		Repo:           *repo,
 		CurrentVersion: envelope.Version,
 		Version:        *version,
-		Channel:        *channel,
+		Channel:        channelVal,
 		InstallDir:     installDir,
 		CheckOnly:      *check,
 		Force:          *force,
 		Restart:        *restart && !*noRestart,
-		PublicKey:      *pubkey,
+		PublicKey:      pubkeyVal,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "update:", err)

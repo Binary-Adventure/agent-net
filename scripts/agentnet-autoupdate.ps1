@@ -22,11 +22,13 @@ switch ($Action.ToLower()) {
             Copy-Item -LiteralPath $Exe -Destination $installedExe -Force
         }
         $log = Join-Path $AppDir 'update.log'
+        $cfgPath = Join-Path $AppDir 'config.json'
         $utf8 = New-Object System.Text.UTF8Encoding($false)
         $lines = @(
             "`$exe = '$installedExe'",
+            "`$cfg = '$cfgPath'",
             "`$log = '$log'",
-            "& `$exe update -restart *>> `$log"
+            "& `$exe update -restart -c `$cfg *>> `$log"
         )
         [System.IO.File]::WriteAllText($runScript, ($lines -join [Environment]::NewLine) + [Environment]::NewLine, $utf8)
         # wscript.exe is a GUI-subsystem launcher, so the task starts PowerShell hidden without a console flash.
